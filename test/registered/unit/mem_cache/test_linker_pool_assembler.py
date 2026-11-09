@@ -912,9 +912,73 @@ class TestHybridDevicePoolAssembler(CustomTestCase):
         params.mtp_draft_device_pools = (object(),)
         with self.assertRaisesRegex(ValueError, "plain MLA"):
             resolve()
-        params.mtp_draft_device_pools = ()
-        kvcache.full_kv_pool = MHATokenToKVPool.__new__(MHATokenToKVPool)
-        with self.assertRaisesRegex(ValueError, "plain MLA"):
+
+    def test_mha_mamba_maps_kv_and_state_slots(self):
+        """Qwen3.5-style hybrids: an MHA full-attention pool next to Mamba maps
+        each full layer to its K and V buffer, the V half offset by the layer
+        count, and still rejects scaled (quantized) KV."""
+        from sglang.srt.mem_cache.hybrid_cache import linker_pool_assembler
+        from sglang.srt.mem_cache.memory_pool import (
+            HybridLinearKVPool,
+            MHATokenToKVPool,
+        )
+
+        kvcache = HybridLinearKVPool.__new__(HybridLinearKVPool)
+        kvcache.start_layer = 0
+        kvcache.full_attention_layer_id_mapping = {3: 0, 7: 1}
+        full = MHATokenToKVPool.__new__(MHATokenToKVPool)
+        full.k_scale_buffer = full.native_k_scale_buffer = None
+        full.k_buffer = [torch.zeros((8, 2, 4), dtype=torch.uint8) for _ in range(2)]
+        full.v_buffer = [torch.zeros((8, 2, 4), dtype=torch.uint8) for _ in range(2)]
+        kvcache.full_kv_pool = full
+        mamba_cache = SimpleNamespace(
+            temporal=torch.zeros((6, 4, 3), dtype=torch.uint8),
+            conv=[torch.zeros((6, 4, 2), dtype=torch.uint8)],
+        )
+        params = SimpleNamespace(
+            mtp_draft_device_pools=(),
+            sidecar_draft_device_pools=(),
+            token_to_kv_pool_allocator=SimpleNamespace(
+                state=SimpleNamespace(
+                    pool=SimpleNamespace(mamba_cache=mamba_cache, num_mamba_layers=6),
+                    layer_map={0: 0, 1: 1, 2: 2, 4: 3, 5: 4, 6: 5},
+                    ckpt_pool=None,
+                    short_conv_pool=SimpleNamespace(enabled=False),
+                    ngram_pool=SimpleNamespace(enabled=False),
+                )
+            ),
+        )
+
+        def resolve():
+            with (
+                patch.object(
+                    linker_pool_assembler,
+                    "get_memory",
+                    return_value=SimpleNamespace(enable_unified_memory=False),
+                ),
+                patch.object(
+                    linker_pool_assembler,
+                    "get_parallel",
+                    return_value=SimpleNamespace(attn_dcp_size=1),
+                ),
+            ):
+                return resolve_hybrid_device_pool_group(
+                    kvcache=kvcache,
+                    page_size=2,
+                    params=params,
+                    components={ComponentType.FULL, ComponentType.MAMBA},
+                )
+
+        group = resolve()
+        self.assertEqual(group.num_layers, 8)
+        self.assertFalse(group.rank_replicated)
+        kv, mamba = group.entry_map[PoolName.KV], group.entry_map[PoolName.MAMBA]
+        self.assertEqual(kv.layer_mapping, {3: (0, 2), 7: (1, 3)})
+        self.assertEqual(mamba.layer_mapping, {0: 0, 1: 1, 2: 2, 4: 3, 5: 4, 6: 5})
+        self.assertEqual(kv.prepare_locations(torch.tensor([2, 3])), [2])
+
+        full.k_scale_buffer = [torch.zeros(1)]
+        with self.assertRaisesRegex(ValueError, "scaled KV"):
             resolve()
 
     def test_minimax_m31_nvfp4_maps_page_rows_and_draft(self):

@@ -539,6 +539,7 @@ def _build_mamba_device_pool_group(
     )
     from sglang.srt.mem_cache.memory_pool import (
         HybridLinearKVPool,
+        MHATokenToKVPool,
         MLATokenToKVPool,
     )
 
@@ -546,27 +547,35 @@ def _build_mamba_device_pool_group(
     full_kv_pool = kvcache.full_kv_pool
     if (
         type(kvcache) is not HybridLinearKVPool
-        or type(full_kv_pool) is not MLATokenToKVPool
+        or type(full_kv_pool) not in (MLATokenToKVPool, MHATokenToKVPool)
         or get_parallel().attn_dcp_size > 1
         or params.mtp_draft_device_pools
     ):
         raise ValueError(
             "The direct external linker supports FULL + MAMBA models only with a "
-            "plain MLA pool, without DCP or packed draft KV."
+            "plain MLA or MHA pool, without DCP or packed draft KV."
         )
 
-    entries = [
-        DevicePoolEntry(
+    full_mapping = _stage_local_layer_mapping(
+        kvcache.full_attention_layer_id_mapping, kvcache.start_layer
+    )
+    if type(full_kv_pool) is MHATokenToKVPool:
+        # Same per-layer K/V entry as the SWA + Mamba stack's full pool.
+        kv_entry = _mha_device_pool_entry(
+            PoolName.KV, full_kv_pool, full_mapping, page_size
+        )
+    else:
+        kv_entry = DevicePoolEntry(
             name=PoolName.KV,
             indices_from_pool=PoolName.KV,
             device_pool=full_kv_pool,
             components=[full_kv_pool.kv_buffer],
-            layer_mapping=_stage_local_layer_mapping(
-                kvcache.full_attention_layer_id_mapping, kvcache.start_layer
-            ),
+            layer_mapping=full_mapping,
             page_size=page_size,
             rows_are_pages=False,
-        ),
+        )
+    entries = [
+        kv_entry,
         _mamba_device_pool_entry(
             params.token_to_kv_pool_allocator.state, kvcache.start_layer
         ),
