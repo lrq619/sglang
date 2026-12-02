@@ -3646,6 +3646,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
     async def sigterm_watchdog(self):
         while not self.gracefully_exit:
             await asyncio.sleep(5)
+        logger.warning(f"[lrq_shutdown] watchdog_wake t={time.time():.3f}")
 
         # Drain requests
         while True:
@@ -3682,10 +3683,12 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             self._subprocess_watchdog.stop()
         # Ask schedulers to release resources in userspace and exit (see
         # ShutdownReq), then wait for them before hard-killing the rest.
+        logger.warning(f"[lrq_shutdown] drained_send_shutdown_req t={time.time():.3f}")
         self._dispatch_to_scheduler(ShutdownReq())
         deadline = time.monotonic() + _SCHEDULER_EXIT_TIMEOUT_SECS
         while time.monotonic() < deadline and collect_scheduler_processes():
             time.sleep(0.1)
+        logger.warning(f"[lrq_shutdown] schedulers_gone t={time.time():.3f}")
         stragglers = [proc.pid for proc in collect_scheduler_processes()]
         if stragglers:
             # SIGKILL here lands mid-release,
@@ -3695,6 +3698,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"ShutdownReq, killing them before they released: {stragglers}"
             )
         kill_process_tree(os.getpid(), include_parent=False, wait_timeout=60)
+        logger.warning(f"[lrq_shutdown] children_killed t={time.time():.3f}")
         if self._server_stop_hook is not None:
             # sys.exit() here raises SystemExit into the loop and kills it,
             # so the ASGI server never runs its lifespan shutdown.
@@ -4206,12 +4210,14 @@ class SignalHandler:
         self.tokenizer_manager = tokenizer_manager
 
     def sigterm_handler(self, signum=None, frame=None):
+        logger.warning(f"[lrq_shutdown] sigterm_handler t={time.time():.3f}")
         logger.warning(
             f"SIGTERM received. {signum=} {frame=}. Draining requests and shutting down..."
         )
         self.tokenizer_manager.gracefully_exit = True
 
     def running_phase_sigquit_handler(self, signum=None, frame=None):
+        logger.warning(f"[lrq_shutdown] sigquit_handler t={time.time():.3f}")
         logger.error(
             f"SIGQUIT received. {signum=}, {frame=}. It usually means one child failed."
         )
@@ -4220,6 +4226,7 @@ class SignalHandler:
         if self.tokenizer_manager._subprocess_watchdog is not None:
             self.tokenizer_manager._subprocess_watchdog.stop()
         self.tokenizer_manager.dump_requests_before_crash()
+        logger.warning(f"[lrq_shutdown] crash_dump_done t={time.time():.3f}")
         kill_process_tree(os.getpid())
 
 

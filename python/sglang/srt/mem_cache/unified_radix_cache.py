@@ -1451,6 +1451,8 @@ class UnifiedRadixCache(BasePrefixCache):
             super().free_kv_row(kv, ranges)
 
     def claim_kv_row(self, req: Req) -> bool:
+        if self.linker is not None and req.finished():
+            self.linker.touch_finished(req.rid)
         if (
             self.linker is not None
             and self.linker.load_mode == "prefetch"

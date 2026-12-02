@@ -31,6 +31,31 @@ from sglang.srt.mem_cache.pool_host import HostKVCache, HostTensorAllocator
 from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.observability.metrics_collector import StorageMetrics
 
+# Experiment instrumentation (agent_serving, not upstream): one CSV row per
+# batch put when SGLANG_LRQ_PUT_LOG is set.
+_LRQ_PUT_LOG = os.environ.get("SGLANG_LRQ_PUT_LOG")
+
+
+def _lrq_log_put(key_strs, buffer_sizes, results, put_start: float) -> None:
+    if not _LRQ_PUT_LOG:
+        return
+    put_s = time.perf_counter() - put_start
+    num_buffers = 0
+    num_bytes = 0
+    for size in buffer_sizes:
+        if isinstance(size, Sequence):
+            num_buffers += len(size)
+            num_bytes += sum(size)
+        else:
+            num_buffers += 1
+            num_bytes += size
+    num_failed = sum(1 for r in results if r < 0)
+    with open(_LRQ_PUT_LOG, "a") as f:
+        f.write(
+            f"{time.time():.6f},{len(key_strs)},{num_buffers},{num_bytes},"
+            f"{put_s:.6f},{num_failed}\n"
+        )
+
 DEFAULT_LOCAL_BUFFER_SIZE = 16 * 1024 * 1024  # 16 MB
 SETUP_TIMEOUT = 600  # 10min
 DEFAULT_TENANT_ID = "default"
@@ -1795,17 +1820,20 @@ class MooncakeStore(HiCacheStorage, MooncakeBaseStore):
             config = config or self._replicate_config_cls()
             config.session_ids = session_ids
 
+        put_start = time.perf_counter()
         if self._uses_multi_buffer(buffer_ptrs):
             config = config or self._replicate_config_cls()
-            return self.store.batch_put_from_multi_buffers(
+            results = self.store.batch_put_from_multi_buffers(
                 key_strs, buffer_ptrs, buffer_sizes, config
             )
         elif config is not None:
-            return self.store.batch_put_from(
+            results = self.store.batch_put_from(
                 key_strs, buffer_ptrs, buffer_sizes, config
             )
         else:
-            return self.store.batch_put_from(key_strs, buffer_ptrs, buffer_sizes)
+            results = self.store.batch_put_from(key_strs, buffer_ptrs, buffer_sizes)
+        _lrq_log_put(key_strs, buffer_sizes, results, put_start)
+        return results
 
     def _get_batch_zero_copy_impl(
         self, key_strs: List[str], buffer_ptrs: List[Any], buffer_sizes: List[Any]

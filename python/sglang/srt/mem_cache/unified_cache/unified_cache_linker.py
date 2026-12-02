@@ -165,6 +165,8 @@ class UnifiedCacheLinker(ABC):
     layer_done_counter: object
     pools: dict[PoolName, object]
     load_mode = "layer_wise"
+    # Refresh the whole matched path in the store on every access (L2-like LRU).
+    touch_full_path = False
     prefetch_policy = "timeout"
     # None when the current stream is the only one using the pages.
     forward_stream: Optional[torch.cuda.Stream] = None
@@ -231,6 +233,12 @@ class UnifiedCacheLinker(ABC):
 
         ``session_id`` names the session whose insert produced the transfers,
         when known; backends may attribute the stored objects to it.
+        """
+
+    def touch(self, transfers: list[PoolTransfer]) -> None:
+        """Refresh the store's recency of these objects, without moving data.
+
+        Fire-and-forget; a backend without recency control ignores it.
         """
 
     @abstractmethod
@@ -330,6 +338,9 @@ class UnifiedCacheLinkerWrapper:
         self.pending_offloads: list[_PendingOffload] = []
         # Page-aligned radix-key prefix excluded from offload during an insert.
         self.offload_skip_prefix_len = 0
+        # rid -> storage hashes of the request's whole page-aligned path, kept
+        # from its first match until it finishes (touch_full_path only).
+        self.touched_paths: dict[str, list[str]] = {}
 
         cache.tree_core.enable_external_cache_linker = True
         cache.write_through_threshold = 1
@@ -348,6 +359,8 @@ class UnifiedCacheLinkerWrapper:
         key, _ = key.maybe_to_bigram_view(cache.tree_core.is_eagle)
         page = cache.page_size
         device_hit_len = result.device_prefix_len
+        if self.cache_linker.touch_full_path and req.rid not in self.touched_paths:
+            self._touch_path(req.rid, key)
         if self.load_mode == "prefetch":
             # Prefetch is issued on enqueue; only completed GPU KV is matchable.
             return result
@@ -593,6 +606,38 @@ class UnifiedCacheLinkerWrapper:
             self.cache.prefetch_loaded_storage_start_by_reqid[request] = start
         finally:
             self.cache.dec_lock_ref(state.anchor_node_id, state.anchor_lock)
+
+    def _touch_path(self, rid: str, key: RadixKey) -> None:
+        """Refresh the store's recency of every stored page on this path,
+        including the device-hit head that lookup never queries."""
+        page = self.cache.page_size
+        path_len = len(key) // page * page
+        hashes = (
+            get_storage_hash_str(key[:path_len], None, page_size=page)
+            if path_len
+            else []
+        )
+        self.touched_paths[rid] = hashes
+        self._send_touch(hashes)
+
+    def _send_touch(self, hashes: list[str]) -> None:
+        if not hashes:
+            return
+        transfers = []
+        for component in self._components:
+            transfer = component.build_external_linker_transfer(
+                LinkerTransferPhase.LOOKUP, None, hashes
+            )
+            if transfer is None:
+                return
+            transfers.append(transfer)
+        self.cache_linker.touch(transfers)
+
+    def touch_finished(self, rid: str) -> None:
+        """A finished request refreshes its path again, as an L2 insert would."""
+        hashes = self.touched_paths.pop(rid, None)
+        if hashes:
+            self._send_touch(hashes)
 
     def _sync_restorable_prefix(
         self, restorable: list[int], *, num_pages: int, device_hit_pages: int
@@ -892,6 +937,7 @@ class UnifiedCacheLinkerWrapper:
         for request in list(self.prefetches):
             self._finish_prefetch(request, publish=False)
         self.hit_markers.clear()
+        self.touched_paths.clear()
         self.inflight_load_rids.clear()
         self.private_load_indices.clear()
         self.inflight_load_index = -1

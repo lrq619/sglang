@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import threading
+import time
 from concurrent.futures import Future
 from copy import deepcopy
 from queue import Empty, Queue
@@ -33,6 +35,9 @@ from sglang.srt.runtime_context import (
 from sglang.srt.utils import freeze_gc, get_device_module
 
 logger = logging.getLogger(__name__)
+# Experiment instrumentation (agent_serving, not upstream): one CSV row per
+# offload task when SGLANG_LRQ_OFFLOAD_LOG is set.
+_LRQ_OFFLOAD_LOG = os.environ.get("SGLANG_LRQ_OFFLOAD_LOG")
 device_module = get_device_module()
 
 
@@ -79,6 +84,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.offload_owner = not rank_replicated or tp_rank == 0
         extra_config = deepcopy(extra_config or {})
         self.load_mode = extra_config.pop("load_mode", "layer_wise")
+        self.touch_full_path = bool(extra_config.pop("touch_full_path", False))
         # TODO: unlike `HiCacheController._generate_storage_config`, this sets no
         # `dp_rank`. Aligning the storage-config producers changes persisted
         # storage keys, so it waits for a storage-key format change.
@@ -154,7 +160,7 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             tuple[list[PoolTransfer], int, list[object], str | None] | None
         ] = Queue()
         self.offload_results: Queue[bool] = Queue()
-        self.stats = {"lookup": 0, "load": 0, "offload": 0}
+        self.stats = {"lookup": 0, "load": 0, "offload": 0, "touch": 0, "touch_pages": 0}
         self.load_thread = threading.Thread(
             target=self.load_thread_func,
             daemon=True,
@@ -167,6 +173,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
             name=f"mooncake-offload-tp{tp_rank}",
         )
         self.offload_thread.start()
+        self.touch_queue: Queue[tuple[list[str], list[PoolTransfer]] | None] = Queue()
+        self.touch_thread = threading.Thread(
+            target=self.touch_thread_func,
+            daemon=True,
+            name=f"mooncake-touch-tp{tp_rank}",
+        )
+        self.touch_thread.start()
 
     def register_buffers(self) -> None:
         seen = set()
@@ -445,7 +458,9 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 if task is None:
                     return
                 expanded, tokens, ready, session_id = task
+                task_start = time.perf_counter()
                 ready.synchronize()
+                set_start = time.perf_counter()
                 extra_info = (
                     HiCacheStorageExtraInfo(extra_info={"session_id": session_id})
                     if session_id
@@ -453,6 +468,13 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 )
                 results = self.storage.batch_set_v2(expanded, extra_info)
                 success = all(all(pool_results) for pool_results in results.values())
+                if _LRQ_OFFLOAD_LOG:
+                    done = time.perf_counter()
+                    with open(_LRQ_OFFLOAD_LOG, "a") as f:
+                        f.write(
+                            f"{time.time():.6f},{tokens},{set_start - task_start:.6f},"
+                            f"{done - set_start:.6f},{int(success)}\n"
+                        )
                 if success:
                     self.stats["offload"] += 1
                     if self.stats["offload"] == 1:
@@ -463,6 +485,31 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
                 self.offload_results.put(False)
             finally:
                 self.offload_queue.task_done()
+
+    def touch(self, transfers: list[PoolTransfer]) -> None:
+        expanded = self.pool_group.resolve_transfers(transfers)
+        if not expanded:
+            return
+        kv = next(transfer for transfer in transfers if transfer.name == PoolName.KV)
+        if kv.keys:
+            self.touch_queue.put((list(kv.keys), expanded))
+
+    def touch_thread_func(self) -> None:
+        # An exist query grants each found object a read lease on the master,
+        # which is what Mooncake's lease-ordered eviction ranks by.
+        while True:
+            task = self.touch_queue.get()
+            if task is None:
+                return
+            page_keys, expanded = task
+            try:
+                self.storage.batch_exists_v2(page_keys, expanded)
+                self.stats["touch"] += 1
+                self.stats["touch_pages"] += len(page_keys)
+                if self.stats["touch"] == 1:
+                    logger.info("Mooncake direct linker touch: pages=%d", len(page_keys))
+            except Exception:
+                logger.exception("Mooncake touch failed")
 
     def num_completed_offloads(self) -> int:
         return self.offload_results.qsize()
@@ -487,8 +534,10 @@ class MooncakeDirectLinker(UnifiedCacheLinker):
         self.reset()
         self.load_queue.put(None)
         self.offload_queue.put(None)
+        self.touch_queue.put(None)
         self.load_thread.join()
         self.offload_thread.join()
+        self.touch_thread.join()
         logger.info("Mooncake direct linker stats: %s", self.stats)
         self.storage.close()
         if self.mla_broadcaster is not None:

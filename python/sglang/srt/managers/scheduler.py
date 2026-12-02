@@ -1420,6 +1420,106 @@ class Scheduler(
 
     def init_pause_state(self):
         self.pause_state = PauseState()
+        # Scale-down experiment hook (agent_serving, not upstream): creating the file
+        # SGLANG_LRQ_FLUSH_TRIGGER makes the scheduler flush every running request's
+        # KV to the external linker in place; one JSON line per flush goes to
+        # SGLANG_LRQ_FLUSH_LOG. TP=1 only (each rank would race for the file).
+        self._lrq_flush_trigger = os.environ.get("SGLANG_LRQ_FLUSH_TRIGGER")
+        self._lrq_flush_log = os.environ.get("SGLANG_LRQ_FLUSH_LOG")
+        self._lrq_flush_next_check = 0.0
+
+    def _lrq_flush_requested(self) -> bool:
+        if not self._lrq_flush_trigger:
+            return False
+        now = time.monotonic()
+        if now < self._lrq_flush_next_check:
+            return False
+        self._lrq_flush_next_check = now + 0.1
+        try:
+            os.remove(self._lrq_flush_trigger)
+        except FileNotFoundError:
+            return False
+        return True
+
+    def _lrq_flush_to_l3(self) -> None:
+        """Persist what the running requests have decoded so far, then block until
+        every pending linker offload (this flush plus the backlog) has landed.
+
+        Called with no forward in flight. Each decoding request is checkpointed
+        into the tree like a prefill chunk, which issues the write-through; under
+        a Mamba extra buffer the insert stops at the last tracked state
+        (mamba_track_interval), so up to that many tail tokens stay unpersisted.
+        """
+        import json
+
+        rec = {"t_wall": time.time()}
+        t0 = time.perf_counter()
+        wrapper = getattr(self.tree_cache, "linker", None)
+        if wrapper is None:
+            logger.error("[lrq_flush] no external cache linker; ignored")
+            return
+        backend = wrapper.cache_linker
+        stats = getattr(backend, "stats", {})
+        offloads_before = stats.get("offload", 0)
+        queue = getattr(backend, "offload_queue", None)
+        rec["pending_nodes_before"] = len(wrapper.pending_offloads)
+        rec["offload_queue_before"] = queue.qsize() if queue is not None else -1
+
+        page = self.tree_cache.page_size
+        mamba_tracked = getattr(self.tree_cache, "enable_mamba_extra_buffer", False)
+        reqs = [
+            r
+            for r in self.running_batch.reqs
+            if not r.finished() and r.kv.holds_kv and not r.skip_radix_cache_insert
+        ]
+        n_ckpt = new_tokens = tail_tokens = owned_tokens = 0
+        for req in reqs:
+            owned = req.owned_kv_len()
+            owned_tokens += owned
+            before = req.kv.cache_inserted_len
+            limit = owned
+            if mamba_tracked:
+                limit = min(owned, req.kv.mamba_last_track_seqlen or 0)
+            if limit // page * page > before:
+                req.refresh_fill_ids()
+                self.tree_cache.checkpoint(req, up_to=owned)
+                n_ckpt += 1
+                new_tokens += req.kv.cache_inserted_len - before
+            tail_tokens += owned - req.kv.cache_inserted_len
+        t1 = time.perf_counter()
+        rec["pending_nodes_after_ckpt"] = len(wrapper.pending_offloads)
+
+        deadline = t1 + 600
+        timed_out = False
+        while wrapper.pending_offloads:
+            self.tree_cache.check_hicache_events()
+            if not wrapper.pending_offloads:
+                break
+            if time.perf_counter() > deadline:
+                timed_out = True
+                break
+            time.sleep(0.001)
+        t2 = time.perf_counter()
+
+        rec.update(
+            running_reqs=len(self.running_batch.reqs),
+            flushed_reqs=len(reqs),
+            checkpointed_reqs=n_ckpt,
+            owned_tokens=owned_tokens,
+            new_tokens_inserted=new_tokens,
+            tail_tokens_unpersisted=tail_tokens,
+            waiting_reqs=len(self.waiting_queue),
+            offloads_completed=stats.get("offload", 0) - offloads_before,
+            ckpt_s=t1 - t0,
+            drain_s=t2 - t1,
+            total_s=t2 - t0,
+            timed_out=timed_out,
+        )
+        line = json.dumps(rec)
+        logger.info(f"[lrq_flush] {line}")
+        if self._lrq_flush_log:
+            with open(self._lrq_flush_log, "a") as f:
+                f.write(line + "\n")
 
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
@@ -2133,6 +2233,8 @@ class Scheduler(
             if self.pause_state.paused:
                 self._record_scheduler_state_for_paused_engine()
                 continue
+            if self._lrq_flush_requested():
+                self._lrq_flush_to_l3()
 
             # Get the next batch to run
             plan = self.get_next_batch_to_run(
@@ -2182,6 +2284,10 @@ class Scheduler(
             process_last_batch_early = self.should_process_last_batch_early(
                 self.last_batch
             )
+            # A flush needs no forward in flight: take the early-processing path.
+            lrq_flush = self._lrq_flush_requested()
+            if lrq_flush and self.last_batch:
+                process_last_batch_early = True
             if process_last_batch_early:
                 pop_and_process()
                 # Opportunistic flush at the early-processing sync boundary:
@@ -2191,6 +2297,8 @@ class Scheduler(
                 # page tables and ledger inconsistent.
                 if self.enable_unified_memory:
                     self.token_to_kv_pool_allocator.flush_opportunistic()
+            if lrq_flush:
+                self._lrq_flush_to_l3()
 
             # Get the next batch to run
             plan = self.get_next_batch_to_run(
@@ -6828,6 +6936,7 @@ def run_scheduler_process(
             except Exception:
                 pass
     finally:
+        logger.warning(f"[lrq_shutdown] sched_finally_start t={time.time():.3f}")
         if scheduler is not None:
             # FPM has a background ZMQ publisher thread that needs explicit
             # teardown to flush queued metrics and close the socket cleanly.
@@ -6840,5 +6949,7 @@ def run_scheduler_process(
             # and the synchronize() in destroy() could itself hang.
             if scheduler.gracefully_exit:
                 scheduler.release_host_resources()
+                logger.warning(f"[lrq_shutdown] sched_host_released t={time.time():.3f}")
                 # Last: anything above may still need a working communicator.
                 abort_distributed_environment()
+                logger.warning(f"[lrq_shutdown] sched_dist_aborted t={time.time():.3f}")
