@@ -37,6 +37,8 @@ from sglang.srt.managers.io_struct import (
     ExpertDistributionReq,
     ExpertDistributionReqOutput,
     ExpertDistributionReqType,
+    CommitAllReqInput,
+    CommitAllReqOutput,
     FlushCacheReqInput,
     FlushCacheReqOutput,
     GetHiCacheL3LayoutReq,
@@ -132,6 +134,7 @@ _COMMUNICATOR_SPECS = [
     ("slow_down", SlowDownReqOutput),
     ("pd_role_switch", PdRoleSwitchReqOutput),
     ("flush_cache", FlushCacheReqOutput),
+    ("commit_all", CommitAllReqOutput),
     ("add_external_corpus", AddExternalCorpusReqOutput),
     ("remove_external_corpus", RemoveExternalCorpusReqOutput),
     ("list_external_corpora", ListExternalCorporaReqOutput),
@@ -337,6 +340,11 @@ class TokenizerControlMixin:
         if result.success and self.mm_processor is not None:
             self.mm_processor.clear_preprocess_cache()
         return result
+
+    async def commit_all(self: TokenizerManager) -> CommitAllReqOutput:
+        """Persist every live request's KV to L3 and evict them (migration)."""
+        self.auto_create_handle_loop()
+        return (await self.commit_all_communicator(CommitAllReqInput()))[0]
 
     async def clear_hicache_storage(self: TokenizerManager) -> ClearHiCacheReqOutput:
         """Clear the hierarchical cache storage."""

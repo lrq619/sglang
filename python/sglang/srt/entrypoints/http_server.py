@@ -1040,6 +1040,16 @@ async def flush_cache(timeout: float = Query(0.0, ge=0.0)):
     )
 
 
+@app.post("/commit_all")
+@auth_level(AuthLevel.ADMIN_OPTIONAL)
+async def commit_all():
+    """Persist every live request's KV to L3, evict them all and return, per rid,
+    the tokens generated so far and the stats a resubmission passes back as
+    `resume` (see sglang/srt/observability/migration.py)."""
+    ret = await _global_state.tokenizer_manager.commit_all()
+    return ORJSONResponse({"requests": ret.requests, "flush": ret.flush})
+
+
 @app.post("/add_external_corpus")
 @auth_level(AuthLevel.ADMIN_OPTIONAL)
 async def add_external_corpus(request: Request):

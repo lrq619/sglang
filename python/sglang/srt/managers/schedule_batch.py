@@ -754,6 +754,15 @@ class Req(ReqDllmMixin):
         self.cached_tokens_device = 0  # Tokens from device cache (GPU)
         self.cached_tokens_host = 0  # Tokens from host cache (CPU memory)
         self.cached_tokens_storage = 0  # Tokens from L3 storage backend
+        # External linker (L3 -> HBM) loads: tokens loaded over the request's
+        # life; of the prefill batch of its latest load, the requests, the tokens
+        # every request in it loaded from L3, and the tokens it computed.
+        self.l3_load_tokens = 0
+        self.l3_load_batch_size = 0
+        self.l3_load_batch_load_tokens = 0
+        self.l3_load_batch_new_tokens = 0
+        # Tokens queued by load_back for the batch being formed.
+        self.l3_load_pending = 0
         self._cache_breakdown_computed = (
             False  # Track if breakdown was already computed
         )

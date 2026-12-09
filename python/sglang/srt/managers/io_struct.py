@@ -333,6 +333,10 @@ class GenerateReqInput:
     no_logs: bool = False
     # For custom metric labels
     custom_labels: Optional[Dict[str, str]] = None
+    # Earlier legs of a request moved off other instances by /commit_all, oldest
+    # first, each a /commit_all entry plus the caller's requeue_s; see
+    # observability/migration.py for how the final meta_info merges them.
+    resume: Optional[List[Dict[str, Any]]] = None
 
     # (Internal) Whether to return bytes for image generation
     return_bytes: bool = False
@@ -1063,6 +1067,7 @@ class GenerateReqInput:
             kv_hints=(self.kv_hints[i] if self.kv_hints is not None else None),
             no_logs=self.no_logs,
             custom_labels=self.custom_labels,
+            resume=self.resume,
             return_bytes=self.return_bytes,
             return_entropy=self.return_entropy,
             return_prompt_token_ids=self.return_prompt_token_ids,
@@ -1936,6 +1941,17 @@ class FlushCacheReqInput(BaseReq, kw_only=True):
 class FlushCacheReqOutput(BaseReq, kw_only=True):
     success: bool
     message: str = ""
+
+
+class CommitAllReqInput(BaseReq, kw_only=True):
+    pass
+
+
+class CommitAllReqOutput(BaseReq, kw_only=True):
+    # rid -> /commit_all entry (observability/migration.py: migration_entry).
+    requests: Dict[str, Any]
+    # The L3 flush that preceded the eviction (scheduler._lrq_flush_to_l3 record).
+    flush: Dict[str, Any]
 
 
 class AddExternalCorpusReqInput(BaseReq, kw_only=True):

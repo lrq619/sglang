@@ -4075,7 +4075,11 @@ class UnifiedRadixCache(BasePrefixCache):
         req = params.req
         assert req is not None
         if self.linker is not None and self.linker.has_hit(req.rid):
-            return self.linker.load_back(req)
+            loaded = self.linker.load_back(req)
+            if loaded[0] > 0:
+                req.l3_load_tokens += loaded[0]
+                req.l3_load_pending += loaded[0]
+            return loaded
         last_best_match_device_node_id = req.last_node
 
         if (

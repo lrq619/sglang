@@ -187,6 +187,8 @@ from sglang.srt.managers.io_struct import (
     MMInputsProcessError,
     OpenSessionReqInput,
     PauseGenerationReqInput,
+    CommitAllReqInput,
+    CommitAllReqOutput,
     PdRoleSwitchReqInput,
     PluginWeightUpdateReqInput,
     ProfileReq,
@@ -362,6 +364,10 @@ from sglang.srt.models.unlimited_ocr_v2_support.scheduler_runtime import (
 )
 from sglang.srt.multimodal.transport.receive_budget import ReceiveFeatureBudget
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
+from sglang.srt.observability.migration import (
+    MIGRATED_ABORT_MESSAGE,
+    commit_all_entries,
+)
 from sglang.srt.observability.req_time_stats import (
     flush_trace_batch,
     set_schedule_time_batch,
@@ -1427,6 +1433,9 @@ class Scheduler(
         self._lrq_flush_trigger = os.environ.get("SGLANG_LRQ_FLUSH_TRIGGER")
         self._lrq_flush_log = os.environ.get("SGLANG_LRQ_FLUSH_LOG")
         self._lrq_flush_next_check = 0.0
+        # A /commit_all waiting for the next point with no forward in flight.
+        self._commit_all_req: Optional[CommitAllReqInput] = None
+        self._commit_all_recv_time = 0.0
 
     def _lrq_flush_requested(self) -> bool:
         if not self._lrq_flush_trigger:
@@ -1441,7 +1450,7 @@ class Scheduler(
             return False
         return True
 
-    def _lrq_flush_to_l3(self) -> None:
+    def _lrq_flush_to_l3(self, reqs: Optional[List[Req]] = None) -> Dict[str, Any]:
         """Persist what the running requests have decoded so far, then block until
         every pending linker offload (this flush plus the backlog) has landed.
 
@@ -1457,7 +1466,7 @@ class Scheduler(
         wrapper = getattr(self.tree_cache, "linker", None)
         if wrapper is None:
             logger.error("[lrq_flush] no external cache linker; ignored")
-            return
+            return {**rec, "error": "no external cache linker"}
         backend = wrapper.cache_linker
         stats = getattr(backend, "stats", {})
         offloads_before = stats.get("offload", 0)
@@ -1467,9 +1476,11 @@ class Scheduler(
 
         page = self.tree_cache.page_size
         mamba_tracked = getattr(self.tree_cache, "enable_mamba_extra_buffer", False)
+        if reqs is None:
+            reqs = self.running_batch.reqs
         reqs = [
             r
-            for r in self.running_batch.reqs
+            for r in reqs
             if not r.finished() and r.kv.holds_kv and not r.skip_radix_cache_insert
         ]
         n_ckpt = new_tokens = tail_tokens = owned_tokens = 0
@@ -1520,6 +1531,92 @@ class Scheduler(
         if self._lrq_flush_log:
             with open(self._lrq_flush_log, "a") as f:
                 f.write(line + "\n")
+        return rec
+
+    def handle_commit_all(self, recv_req: CommitAllReqInput) -> None:
+        """Defer /commit_all to the event loop's next point with no forward in flight."""
+        assert self._commit_all_req is None, "a /commit_all is already pending"
+        self._commit_all_req = recv_req
+        # The wait for the in-flight batch counts: the requests stall from here.
+        self._commit_all_recv_time = time.perf_counter()
+
+    def _commit_all_requested(self) -> bool:
+        return self._commit_all_req is not None
+
+    def _commit_all(self) -> None:
+        """Persist every live request's KV to L3, evict them all with a "migrated"
+        abort and answer /commit_all with an entry per rid. Runs inside one loop
+        iteration, so nothing new is scheduled until it returns. TP=1, no PP."""
+        recv_req, self._commit_all_req = self._commit_all_req, None
+        live = self._commit_all_live_reqs()
+        flush = self._lrq_flush_to_l3(
+            [r for r in live if r is not self.chunked_req]
+        )
+        evicted = commit_all_entries(
+            running=live,
+            chunked=self.chunked_req,
+            waiting=list(self.waiting_queue),
+            build_request_stats=self.output_streamer.build_request_stats,
+            commit_started=self._commit_all_recv_time,
+            flush_s=flush.get("total_s", 0.0),
+        )
+        self._evict_all_migrated()
+        logger.info(
+            f"[commit_all] evicted={len(evicted)} flush_s={flush.get('total_s')}"
+        )
+        self.send_control_output(
+            CommitAllReqOutput(requests=evicted, flush=flush), recv_req
+        )
+
+    def _commit_all_live_reqs(self) -> List[Req]:
+        """Every request /commit_all evicts besides the waiting queue: the running
+        batch, a prefill batch whose result was processed but not yet merged into
+        it (commit_all runs before get_next_batch_to_run), and the chunked request.
+        Entries, flush and eviction all use this one list, so no request is evicted
+        without an entry."""
+        reqs = [r for r in self.running_batch.reqs if not r.finished()]
+        if (
+            self.last_batch is not None
+            and self.last_batch.forward_mode.is_extend()
+            and self.last_batch is not self.running_batch
+        ):
+            reqs += [
+                r for r in self.last_batch.reqs if not r.finished() and r not in reqs
+            ]
+        if (
+            self.chunked_req is not None
+            and not self.chunked_req.finished()
+            and self.chunked_req not in reqs
+        ):
+            reqs.append(self.chunked_req)
+        return reqs
+
+    def _evict_all_migrated(self) -> None:
+        """Release every running, chunked and waiting request and tell the tokenizer
+        each ended with FINISH_ABORT(err_type="migrated"); their KV is already in
+        the tree (and L3) from the flush."""
+        reason = FINISH_ABORT(MIGRATED_ABORT_MESSAGE, err_type="migrated")
+        retract_reqs = self._commit_all_live_reqs()
+        if retract_reqs:
+            retract_all(
+                reqs=retract_reqs,
+                tree_cache=self.tree_cache,
+                request_retirer=self.request_retirer,
+                offload_kv=False,
+            )
+        self.running_batch.filter_batch(keep_indices=[])
+        self.running_reqs.leave(retract_reqs)
+        self.prefill_launched_reqs.leave(retract_reqs)
+        for req in retract_reqs:
+            self.request_retirer.abort_retracted(req, reason=reason)
+        self.running_batch.batch_is_full = False
+        self.chunked_req = None
+        self.last_batch = None
+        self.cur_batch_for_debug = None
+        for req in self.waiting_queue.take():
+            self.request_retirer.abort(
+                req, reason=reason, finished_reason=reason.to_json(), checkpoint=False
+            )
 
     def init_chunked_prefill(self):
         self.chunked_prefill_size = get_schedule().chunked_prefill_size
@@ -2106,6 +2203,7 @@ class Scheduler(
                 ),
                 (UnloadLoRAAdapterReqInput, self.unload_lora_adapter),
                 (PauseGenerationReqInput, self.pause_generation),
+                (CommitAllReqInput, self.handle_commit_all),
                 (ContinueGenerationReqInput, self.continue_generation),
                 (ConfigureLoggingReq, self.configure_logging),
                 (ScaleElasticEPReqInput, self.handle_scale_elastic_ep),
@@ -2235,6 +2333,8 @@ class Scheduler(
                 continue
             if self._lrq_flush_requested():
                 self._lrq_flush_to_l3()
+            if self._commit_all_requested():
+                self._commit_all()
 
             # Get the next batch to run
             plan = self.get_next_batch_to_run(
@@ -2286,7 +2386,8 @@ class Scheduler(
             )
             # A flush needs no forward in flight: take the early-processing path.
             lrq_flush = self._lrq_flush_requested()
-            if lrq_flush and self.last_batch:
+            commit_all = self._commit_all_requested()
+            if (lrq_flush or commit_all) and self.last_batch:
                 process_last_batch_early = True
             if process_last_batch_early:
                 pop_and_process()
@@ -2299,6 +2400,8 @@ class Scheduler(
                     self.token_to_kv_pool_allocator.flush_opportunistic()
             if lrq_flush:
                 self._lrq_flush_to_l3()
+            if commit_all:
+                self._commit_all()
 
             # Get the next batch to run
             plan = self.get_next_batch_to_run(
@@ -4745,6 +4848,14 @@ class Scheduler(
             return None, running_batch
 
         can_run_set = set(can_run_list)
+        loading = [req for req in can_run_list if req.l3_load_pending]
+        if loading:
+            batch_load_tokens = sum(req.l3_load_pending for req in loading)
+            for req in loading:
+                req.l3_load_batch_size = len(can_run_list)
+                req.l3_load_batch_load_tokens = batch_load_tokens
+                req.l3_load_batch_new_tokens = adder.log_input_tokens
+                req.l3_load_pending = 0
         retries = self.tree_cache.storage_prefetch_retries
         if self.enable_hicache_storage and retries is not None:
             for req in can_run_list:

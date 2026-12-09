@@ -170,6 +170,7 @@ from sglang.srt.observability.request_dump import (
     save_request_dump,
     write_crash_dump,
 )
+from sglang.srt.observability.migration import merge_resumed_meta_info
 from sglang.srt.observability.request_logger import RequestLogger
 from sglang.srt.observability.request_metrics_exporter import (
     RequestMetricsExporterManager,
@@ -497,6 +498,10 @@ _MANAGER_OWNED_FIELDS = ("model_path", "served_model_name")
 
 # Grace period from ShutdownReq to SIGKILL for each scheduler.
 _SCHEDULER_EXIT_TIMEOUT_SECS = 15
+# Arbitrary: how soon a SIGTERM starts the drain, and how often the drain rechecks
+# (each recheck logs the remaining requests).
+_SIGTERM_POLL_SECS = 0.1
+_SIGTERM_DRAIN_RECHECK_SECS = 1.0
 
 
 class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
@@ -2986,6 +2991,13 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                             num_retractions=request_stats.retraction_count,
                         )
                     )
+                if (
+                    isinstance(state.obj, GenerateReqInput)
+                    and state.obj.resume is not None
+                ):
+                    meta_info = merge_resumed_meta_info(meta_info, state.obj.resume)
+                    if out_dict is not None:
+                        out_dict["meta_info"] = meta_info
 
                 del self.rid_to_state[rid]
 
@@ -3001,7 +3013,15 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                     pending_notify = {}
                     await asyncio.sleep(0)
 
-            if self.enable_metrics and state.obj.log_metrics:
+            # A resumed leg is not a new request: its TTFT and e2e would count the move.
+            if (
+                self.enable_metrics
+                and state.obj.log_metrics
+                and not (
+                    isinstance(state.obj, GenerateReqInput)
+                    and state.obj.resume is not None
+                )
+            ):
                 self.collect_metrics(state, recv_obj, i, request_stats)
             if self.dump_requests_folder and state.finished and state.obj.log_metrics:
                 self.dump_requests(state, out_dict)
@@ -3645,7 +3665,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
 
     async def sigterm_watchdog(self):
         while not self.gracefully_exit:
-            await asyncio.sleep(5)
+            await asyncio.sleep(_SIGTERM_POLL_SECS)
         logger.warning(f"[lrq_shutdown] watchdog_wake t={time.time():.3f}")
 
         # Drain requests
@@ -3674,7 +3694,7 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
                 f"Gracefully exiting... Remaining number of requests {remain_num_req}. Remaining requests {remaining_rids=}."
             )
             if remain_num_req > 0:
-                await asyncio.sleep(5)
+                await asyncio.sleep(_SIGTERM_DRAIN_RECHECK_SECS)
             else:
                 break
 
@@ -3748,6 +3768,11 @@ class TokenizerManager(TokenizerControlMixin, TokenizerManagerScoreMixin):
             "weight_version": self.config_value("weight_version"),
             "e2e_latency": state.time_stats.get_e2e_latency(),
         }
+        if state.time_stats.created_time > 0.0:
+            # A /commit_all migration carries the first leg's arrival to the last leg.
+            meta_info["request_received_ts"] = convert_time_to_realtime(
+                state.time_stats.created_time
+            )
         if recv_obj.weight_versions is not None:
             add_weight_versions_to_meta_info(
                 meta_info,

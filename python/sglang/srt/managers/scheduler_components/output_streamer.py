@@ -170,13 +170,21 @@ class SchedulerOutputStreamer:
                 details["storage"] = req.cached_tokens_storage
             if self.enable_hicache_storage():
                 details["storage_backend"] = self._get_storage_backend_type()
+            if req.l3_load_tokens > 0:
+                details["l3_load_tokens"] = req.l3_load_tokens
+                details["l3_load_batch_size"] = req.l3_load_batch_size
+                details["l3_load_batch_load_tokens"] = req.l3_load_batch_load_tokens
+                details["l3_load_batch_new_tokens"] = req.l3_load_batch_new_tokens
             return details
 
         if req.cached_tokens > 0:
-            return {
-                "device": req.cached_tokens,
-                "host": 0,
-            }
+            details = {"device": req.cached_tokens, "host": 0}
+            if req.l3_load_tokens > 0:
+                details["l3_load_tokens"] = req.l3_load_tokens
+                details["l3_load_batch_size"] = req.l3_load_batch_size
+                details["l3_load_batch_load_tokens"] = req.l3_load_batch_load_tokens
+                details["l3_load_batch_new_tokens"] = req.l3_load_batch_new_tokens
+            return details
 
         return None
 
