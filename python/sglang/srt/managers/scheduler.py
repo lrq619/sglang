@@ -1476,6 +1476,7 @@ class Scheduler(
 
         page = self.tree_cache.page_size
         mamba_tracked = getattr(self.tree_cache, "enable_mamba_extra_buffer", False)
+        reqs_for_commit = reqs is not None
         if reqs is None:
             reqs = self.running_batch.reqs
         reqs = [
@@ -1502,14 +1503,27 @@ class Scheduler(
 
         deadline = t1 + 600
         timed_out = False
-        while wrapper.pending_offloads:
-            self.tree_cache.check_hicache_events()
-            if not wrapper.pending_offloads:
+        # /commit_all runs on all TP ranks. Keep them in the same number
+        # of collective event polls, including on timeout. The file trigger
+        # is local to one process and is only supported at TP=1.
+        sync_tp = reqs_for_commit and self.tp_size > 1
+        while True:
+            pending = bool(wrapper.pending_offloads)
+            expired = time.perf_counter() > deadline
+            if sync_tp:
+                state = torch.tensor([pending, expired], dtype=torch.int32, device="cpu")
+                torch.distributed.all_reduce(
+                    state, op=torch.distributed.ReduceOp.MAX, group=self.tp_cpu_group
+                )
+                pending, expired = state.tolist()
+            if not pending:
                 break
-            if time.perf_counter() > deadline:
+            if expired:
                 timed_out = True
                 break
-            time.sleep(0.001)
+            self.tree_cache.check_hicache_events()
+            if wrapper.pending_offloads:
+                time.sleep(0.001)
         t2 = time.perf_counter()
 
         rec.update(
@@ -1546,7 +1560,7 @@ class Scheduler(
     def _commit_all(self) -> None:
         """Persist every live request's KV to L3, evict them all with a "migrated"
         abort and answer /commit_all with an entry per rid. Runs inside one loop
-        iteration, so nothing new is scheduled until it returns. TP=1, no PP."""
+        iteration, so nothing new is scheduled until it returns. Supports TP without PP."""
         recv_req, self._commit_all_req = self._commit_all_req, None
         live = self._commit_all_live_reqs()
         flush = self._lrq_flush_to_l3(

@@ -379,11 +379,25 @@ def _build_kv_device_pool_group(
     page_size: int,
     mtp_draft_device_pools: tuple[Any, ...] = (),
 ) -> DevicePoolGroup:
-    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool
+    from sglang.srt.mem_cache.memory_pool import DSATokenToKVPool, MHATokenToKVPool
+
+    # Specialized subclasses can have a different layout or extra state.
+    if type(kvcache) is MHATokenToKVPool:
+        if mtp_draft_device_pools or get_parallel().attn_dcp_size > 1:
+            raise ValueError("Direct MHA linking does not support MTP or DCP.")
+        if kvcache.page_size != page_size:
+            raise ValueError("MHA KV page size must match the tree page size.")
+        layers = kvcache.layer_num
+        if not (0 < layers == len(kvcache.k_buffer) == len(kvcache.v_buffer)):
+            raise ValueError("Expected a K and V buffer for each MHA layer.")
+        mapping = {layer: layer for layer in range(layers)}
+        entry = _mha_device_pool_entry(PoolName.KV, kvcache, mapping, page_size)
+        # Each attention TP rank persists its own KV heads.
+        return DevicePoolGroup([entry], layers, page_size, rank_replicated=False)
 
     if not isinstance(kvcache, DSATokenToKVPool):
         raise ValueError(
-            "The direct external linker supports only DSA among single KV "
+            "The direct external linker supports only MHA and DSA among single KV "
             f"pools, got {type(kvcache).__name__}."
         )
     return _build_dsa_device_pool_group(kvcache, page_size, mtp_draft_device_pools)
