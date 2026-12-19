@@ -29,6 +29,9 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     KDAPrefillTrackRows,
     build_track_rows,
 )
+from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+    FlashInferGDNKernel,
+)
 from sglang.srt.layers.attention.linear.kernels.gdn_triton import TritonGDNKernel
 from sglang.srt.layers.attention.linear.kernels.state_pool_io import (
     stage_pool_states,
@@ -63,6 +66,9 @@ _is_hip = is_hip()
 if not is_cpu():
     from sglang.kernels.ops.attention.fla.chunk_delta_h import (
         CHUNK_SIZE as FLA_CHUNK_SIZE,
+    )
+    from sglang.kernels.ops.attention.fla.fused_recurrent import (
+        fused_recurrent_gated_delta_rule_update_fwd,
     )
 
 if is_cuda() or is_hip() or is_xpu():
@@ -602,21 +608,35 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         mamba_cache = self.state_pool.mamba_cache
         capture_tokens = get_exec().graph.cuda_graph_config.prefill.bs or []
+        extend_kernel = self.kernel_dispatcher.extend_kernel
+        if isinstance(extend_kernel, TritonGDNKernel):
+            kernel_ok = buckets_keep_chunk_o_block_size(
+                get_prefill_num_tokens_to_capture(capture_tokens)
+            )
+        else:
+            # The FlashInfer graph extend keeps no per-chunk states, which the
+            # prefix-cache track plan reads.
+            kernel_ok = (
+                isinstance(extend_kernel, FlashInferGDNKernel)
+                and extend_kernel.supports_graph_extend(mamba_cache.temporal)
+                and not get_exec().mamba.enable_mamba_extra_buffer
+            )
         supported = (
             is_cuda()
-            and isinstance(self.kernel_dispatcher.extend_kernel, TritonGDNKernel)
+            and kernel_ok
             and not self.enable_mis
             # The track plan's h rows assume the delta-rule chunk size.
             and self.mamba_chunk_size == FLA_CHUNK_SIZE
             and all(conv.is_contiguous() for conv in mamba_cache.conv)
             and mamba_cache.temporal.is_contiguous()
-            and buckets_keep_chunk_o_block_size(
-                get_prefill_num_tokens_to_capture(capture_tokens)
-            )
         )
         rank0_log(
             "GDN prefill extend inside breakable prefill CUDA graphs: "
-            + ("on" if supported else "unsupported here, layers keep breaking")
+            + (
+                f"on ({type(extend_kernel).__name__})"
+                if supported
+                else "unsupported here, layers keep breaking"
+            )
         )
         return supported
 
@@ -1205,6 +1225,22 @@ class GDNAttnBackend(MambaAttnBackendBase):
         ).transpose(0, 1)
         query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
         g, beta = self._prefill_gates(layer, a, b)
+        extend_kernel = self.kernel_dispatcher.extend_kernel
+        if not isinstance(extend_kernel, TritonGDNKernel):
+            # FlashInfer SM100: a persistent chunked kernel, so the head grid
+            # does not grow with the bucket's padded sequences.
+            return extend_kernel.extend_graph(
+                q=query,
+                k=key,
+                v=value,
+                g=g,
+                beta=beta,
+                ssm_states=ssm_states,
+                head_cu_seqlens=meta.rule_cu_seqlens,
+                head_slots=meta.rule_cache_indices,
+                tail_cu_seqlens=meta.tail_cu_seqlens,
+                tail_slots=meta.tail_slots,
+            )
         core_attn_out, _, h = self.kernel_dispatcher.extend(
             q=query,
             k=key,
@@ -1212,10 +1248,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
             g=g,
             beta=beta,
             ssm_states=ssm_states,
-            cache_indices=meta.cache_indices,
-            query_start_loc=meta.cu_seqlens,
-            chunk_indices=meta.chunk_indices,
-            chunk_offsets=meta.chunk_offsets,
+            cache_indices=meta.rule_cache_indices,
+            query_start_loc=meta.rule_cu_seqlens,
+            chunk_indices=meta.rule_chunk_indices,
+            chunk_offsets=meta.rule_chunk_offsets,
+        )
+        # chunk_fwd_o leaves the tail rows zero; the recurrent step fills them.
+        fused_recurrent_gated_delta_rule_update_fwd(
+            q=query.contiguous(),
+            k=key.contiguous(),
+            v=value.contiguous(),
+            g=g,
+            beta=beta,
+            scale=query.shape[-1] ** -0.5,
+            initial_state_source=ssm_states,
+            initial_state_indices=meta.tail_slots,
+            use_qk_l2norm_in_kernel=True,
+            cu_seqlens=meta.tail_cu_seqlens,
+            output=core_attn_out,
         )
         if meta.track:
             gdn_track_ssm_state(

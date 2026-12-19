@@ -230,6 +230,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         # The SM120 chunked-prefill kernel only accepts float32 initial
         # states; SM100 accepts the state-pool dtype directly.
         self._prefill_needs_fp32_state = sm_major >= 12
+        # Pool dtypes the prefill kernel reads and writes in place via slot indices.
+        self._in_place_prefill_state_dtypes = {
+            9: (torch.float32,),
+            10: (torch.float32, torch.bfloat16),
+        }.get(sm_major, ())
         self.supports_target_verify = sm_major in (9, 10)
         self._aligned_input_buffers: dict[tuple, torch.Tensor] = {}
         self._aligned_parameter_cache: dict[
@@ -612,11 +617,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         return core_attn_out, None, h
 
     def _extend_reads_pool_in_place(self, ssm_states: torch.Tensor) -> bool:
-        # The SM90 prefill kernel computes in fp32 state; other pool dtypes and
-        # strided pools keep the packed gather/scatter path.
+        # Other pool dtypes, SM120 and strided pools keep the packed gather/scatter path.
         return (
-            not self.use_state_pool
-            and ssm_states.dtype == torch.float32
+            ssm_states.dtype in self._in_place_prefill_state_dtypes
             and ssm_states.is_contiguous()
         )
 
@@ -674,6 +677,77 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         )
         output[tail_start:tail_end].copy_(tail_out.view(num_tail_seqs, *v.shape[1:]))
         return output
+
+    def supports_graph_extend(self, ssm_states: torch.Tensor) -> bool:
+        """Whether a breakable prefill graph can capture extend_graph on this pool:
+        the in-place SM100 kernel only reads device tables, never host lengths."""
+        return (
+            torch.cuda.get_device_capability()[0] == 10
+            and self._prefill_fn is not None
+            and self._extend_reads_pool_in_place(ssm_states)
+        )
+
+    def extend_graph(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        ssm_states: torch.Tensor,
+        head_cu_seqlens: torch.Tensor,
+        head_slots: torch.Tensor,
+        tail_cu_seqlens: torch.Tensor,
+        tail_slots: torch.Tensor,
+    ) -> torch.Tensor:
+        """extend for a captured bucket (gdn_prefill_graph.py): the chunked
+        kernel runs the head sequences of ``head_cu_seqlens`` and the recurrent
+        step the 1-token tail rows of ``tail_cu_seqlens``, both on the pool in
+        place. Every launch shape depends on the bucket only; rows in no
+        sequence come out zero."""
+        from sglang.kernels.ops.attention.fla.fused_recurrent import (
+            fused_recurrent_gated_delta_rule_update_fwd,
+        )
+        from sglang.kernels.ops.attention.fla.l2norm import (
+            gdn_prefill_qkv_prepare_fwd,
+        )
+
+        total_seq_len, num_v_heads, head_v_dim = v.shape[1:]
+        q_fi, k_fi, v_fi = gdn_prefill_qkv_prepare_fwd(q[0], k[0], v[0])
+        g_log = g[0].to(torch.float32)
+        beta_fi = beta[0].to(torch.float32)
+        output = v_fi.new_zeros((total_seq_len, num_v_heads, head_v_dim))
+        self._prefill_fn(
+            q=q_fi,
+            k=k_fi,
+            v=v_fi,
+            g=torch.exp(g_log),
+            beta=beta_fi,
+            scale=None,
+            output_final_state=True,
+            cu_seqlens=head_cu_seqlens,
+            use_qk_l2norm_in_kernel=False,
+            output=output,
+            initial_state=ssm_states,
+            output_state=ssm_states,
+            state_indices=head_slots,
+            output_state_indices=head_slots,
+            state_checkpoints=None,
+        )
+        fused_recurrent_gated_delta_rule_update_fwd(
+            q=q_fi[None],
+            k=k_fi[None],
+            v=v_fi[None],
+            g=g_log[None],
+            beta=beta_fi[None],
+            scale=q_fi.shape[-1] ** -0.5,
+            initial_state_source=ssm_states,
+            initial_state_indices=tail_slots,
+            cu_seqlens=tail_cu_seqlens,
+            output=output[None],
+        )
+        return output.view(1, total_seq_len, num_v_heads, head_v_dim)
 
     def _unit_cu_seqlens(self, num_seqs: int, *, device: torch.device) -> torch.Tensor:
         cu_seqlens = self._unit_cu_seqlens_cache.get(num_seqs)

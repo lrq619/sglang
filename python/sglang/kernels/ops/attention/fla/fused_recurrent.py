@@ -1085,7 +1085,10 @@ def fused_recurrent_gated_delta_rule_update_fwd(
     intermediate_state_indices: Optional[torch.Tensor] = None,
     cache_steps: Optional[int] = None,
     retrieve_parent_token: Optional[torch.Tensor] = None,
+    output: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
+    """``output`` (shaped like ``v``) receives the rows of the sequences in
+    ``cu_seqlens``; rows outside every sequence keep their contents."""
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
@@ -1098,6 +1101,9 @@ def fused_recurrent_gated_delta_rule_update_fwd(
     if disable_output_calculation:
         # When output calculation is disabled, allocate minimal tensor
         o = q.new_empty(NK, 1, 1, 1, 1)  # minimal allocation
+    elif output is not None:
+        assert output.shape == v.shape and output.is_contiguous()
+        o = output.view(NK, *v.shape)
     else:
         o = q.new_empty(NK, *v.shape)
 

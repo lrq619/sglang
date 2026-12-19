@@ -19,6 +19,11 @@ Before every replay ``fill`` rebuilds the tables from the batch's CPU lengths
 captured kernels are the eager ones over fixed grids; padded rows point past
 their sequence or carry ``PAD_SLOT_ID`` and return, so every real chunk computes
 exactly what the eager break computes.
+
+A mixed batch's decode rows are its trailing 1-token sequences. The chunked
+delta rule would pay a whole chunk for each, so the ``rule_*`` tables drop them
+(zero length, ``PAD_SLOT_ID``) and the ``tail_*`` tables run them through the
+recurrent single-step update instead, one fixed-size row per sequence slot.
 """
 
 from __future__ import annotations
@@ -80,12 +85,21 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
     track_h_row: torch.Tensor  # [max_seqs] row of the per-chunk states h
     track_conv_start: torch.Tensor  # [max_seqs]
     num_logical_tokens: torch.Tensor  # [1]
+    # The chunked delta rule's view: trailing 1-token rows are zero length.
+    rule_cu_seqlens: torch.Tensor  # [max_seqs + 1]
+    rule_chunk_indices: torch.Tensor  # [max_chunks, 2]
+    rule_chunk_offsets: torch.Tensor  # [max_seqs + 1]
+    # Recurrent tail: row r is the r-th trailing 1-token sequence, empty past them.
+    tail_cu_seqlens: torch.Tensor  # [max_seqs + 1]
+    tail_token_mask: torch.Tensor  # [num_tokens], 1 on the tail rows' tokens
     host: np.ndarray  # int32 staging for `packed`
 
     # Filled on the device from the batch.
     cache_indices: torch.Tensor  # [max_seqs], PAD_SLOT_ID past the batch
     has_initial_state: torch.Tensor  # [max_seqs] bool
     track_dst: torch.Tensor  # [max_seqs] int64
+    rule_cache_indices: torch.Tensor  # [max_seqs], PAD_SLOT_ID on tail rows too
+    tail_slots: torch.Tensor  # [max_seqs], PAD_SLOT_ID past the tail
 
     @classmethod
     def allocate(
@@ -109,6 +123,11 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             max_seqs,  # track_h_row
             max_seqs,  # track_conv_start
             1,  # num_logical_tokens
+            max_seqs + 1,  # rule_cu_seqlens
+            2 * max_chunks,  # rule_chunk_indices
+            max_seqs + 1,  # rule_chunk_offsets
+            max_seqs + 1,  # tail_cu_seqlens
+            num_tokens,  # tail_token_mask
         ]
         packed = torch.zeros(sum(sizes), dtype=torch.int32, device=device)
         views = torch.split(packed, sizes)
@@ -127,12 +146,23 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             track_h_row=views[5],
             track_conv_start=views[6],
             num_logical_tokens=views[7],
+            rule_cu_seqlens=views[8],
+            rule_chunk_indices=views[9].view(max_chunks, 2),
+            rule_chunk_offsets=views[10],
+            tail_cu_seqlens=views[11],
+            tail_token_mask=views[12],
             host=np.zeros(sum(sizes), dtype=np.int32),
             cache_indices=torch.full(
                 (max_seqs,), PAD_SLOT_ID, dtype=cache_index_dtype, device=device
             ),
             has_initial_state=torch.zeros(max_seqs, dtype=torch.bool, device=device),
             track_dst=torch.zeros(max_seqs, dtype=torch.int64, device=device),
+            rule_cache_indices=torch.full(
+                (max_seqs,), PAD_SLOT_ID, dtype=cache_index_dtype, device=device
+            ),
+            tail_slots=torch.full(
+                (max_seqs,), PAD_SLOT_ID, dtype=cache_index_dtype, device=device
+            ),
         )
 
     def can_fit(self, extend_seq_lens: list[int]) -> bool:
@@ -156,21 +186,32 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             f"batch of {bs} sequences / {sum(extend_seq_lens)} tokens exceeds the "
             f"captured bounds ({self.max_seqs} / {self.num_tokens})"
         )
-        self._write_host_tables(
-            lens=np.asarray(extend_seq_lens, dtype=np.int64), track_rows=track_rows
-        )
+        lens = np.asarray(extend_seq_lens, dtype=np.int64)
+        # The prefix-cache track plan reads chunk states of every row, so a
+        # tracked batch keeps its 1-token rows in the chunked rule.
+        num_tail = 0 if track_rows is not None else _num_single_token_tail(lens)
+        self._write_host_tables(lens=lens, num_tail=num_tail, track_rows=track_rows)
         # A pinned block from the caching host allocator keeps the copy
         # asynchronous and is not reused before the copy completes.
         self.packed.copy_(torch.from_numpy(self.host).pin_memory(), non_blocking=True)
         self.cache_indices[:bs].copy_(cache_indices[:bs])
         self.cache_indices[bs:].fill_(PAD_SLOT_ID)
+        head = bs - num_tail
+        self.rule_cache_indices[:head].copy_(cache_indices[:head])
+        self.rule_cache_indices[head:].fill_(PAD_SLOT_ID)
+        self.tail_slots[:num_tail].copy_(cache_indices[head:bs])
+        self.tail_slots[num_tail:].fill_(PAD_SLOT_ID)
         torch.gt(extend_prefix_lens[:bs], 0, out=self.has_initial_state[:bs])
         self.has_initial_state[bs:].fill_(False)
         if track_rows is not None:
             self.track_dst[:bs].copy_(track_rows.dst[:bs])
 
     def _write_host_tables(
-        self, *, lens: np.ndarray, track_rows: Optional[KDAPrefillTrackRows]
+        self,
+        *,
+        lens: np.ndarray,
+        num_tail: int,
+        track_rows: Optional[KDAPrefillTrackRows],
     ) -> None:
         """Write every host-built table into ``self.host`` in ``packed`` order."""
         bs = lens.shape[0]
@@ -218,7 +259,38 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         o = self._write(o=o, values=track_h_row)
         o = self._write(o=o, values=track_conv_start)
         o = self._write(o=o, values=np.array([total]))
+
+        rule_lens = lens.copy()
+        rule_lens[bs - num_tail :] = 0
+        o = self._write_chunk_tables(o=o, lens=rule_lens)
+
+        head_end = total - num_tail
+        tail_cu = np.full(self.max_seqs + 1, total, dtype=np.int64)
+        tail_cu[: num_tail + 1] = head_end + np.arange(num_tail + 1)
+        o = self._write(o=o, values=tail_cu)
+        mask = np.zeros(self.num_tokens, dtype=np.int64)
+        mask[head_end:total] = 1
+        o = self._write(o=o, values=mask)
         assert o == self.host.shape[0]
+
+    def _write_chunk_tables(self, *, o: int, lens: np.ndarray) -> int:
+        """cu_seqlens, (seq, chunk) rows and chunk offsets of the chunked rule."""
+        bs = lens.shape[0]
+        total = int(lens.sum())
+        cu = np.empty(self.max_seqs + 1, dtype=np.int64)
+        cu[0] = 0
+        np.cumsum(lens, out=cu[1 : bs + 1])
+        cu[bs + 1 :] = total
+        o = self._write(o=o, values=cu)
+        n_chunks = (lens + GDN_CHUNK_SIZE - 1) // GDN_CHUNK_SIZE
+        o = self._write_pairs(
+            o=o, counts=n_chunks, rows=self.max_chunks, pad=(0, int(n_chunks[0]))
+        )
+        offsets = np.empty(self.max_seqs + 1, dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum(n_chunks, out=offsets[1 : bs + 1])
+        offsets[bs + 1 :] = offsets[bs]
+        return self._write(o=o, values=offsets)
 
     def _write(self, *, o: int, values: np.ndarray) -> int:
         self.host[o : o + values.shape[0]] = values
@@ -237,3 +309,9 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         table[n:, 0] = pad[0]
         table[n:, 1] = pad[1]
         return o + 2 * rows
+
+
+def _num_single_token_tail(lens: np.ndarray) -> int:
+    """Trailing 1-token sequences: the decode rows of a mixed batch."""
+    not_one = np.flatnonzero(lens != 1)
+    return int(lens.shape[0] - (not_one[-1] + 1 if not_one.size else 0))

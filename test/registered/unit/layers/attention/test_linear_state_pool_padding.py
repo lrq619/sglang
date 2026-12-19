@@ -16,6 +16,7 @@ def _kernel():
     kernel = FlashInferGDNKernel.__new__(FlashInferGDNKernel)
     kernel.use_state_pool = False
     kernel._prefill_needs_fp32_state = False
+    kernel._in_place_prefill_state_dtypes = (torch.float32,)
     kernel._aligned_input_buffers = {}
     kernel._aligned_parameter_cache = {}
     kernel._alignment_fallback_warned = False

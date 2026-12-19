@@ -6,6 +6,10 @@ several sequences, cached prefixes, padding past the batch, chunk-aligned and
 unaligned prefix-cache snapshots, and a batch without tracking. Each replay must
 match the eager path bit for bit on the output, the conv / SSM state pools and
 the track slots, for FP32 and BF16 SSM states.
+
+Untracked trailing 1-token rows (a mixed batch's decode rows) take the
+recurrent single-step update instead of the chunked rule, so those batches
+match the eager chunked path to rounding, not bit for bit.
 """
 
 import unittest
@@ -36,6 +40,8 @@ DIM = (2 * HEADS + V_HEADS) * HEAD_DIM
 BUCKET, MAX_SEQS = 512, 16
 NUM_SLOTS = 48
 CHUNK = 64
+# Recurrent single steps vs the chunked rule on the same rows: rounding only.
+TAIL_TOL = dict(atol=5e-3, rtol=1e-2)
 
 
 def _layer():
@@ -63,7 +69,7 @@ def _layer():
     )
 
 
-def _backend(conv_pool, ssm_pool):
+def _backend(conv_pool, ssm_pool, prefill=LinearAttnKernelBackend.TRITON):
     """The production backend on test pools: slot of request i is i + 1."""
     backend = GDNAttnBackend.__new__(GDNAttnBackend)
     backend.state_pool = None
@@ -89,9 +95,7 @@ def _backend(conv_pool, ssm_pool):
     backend.accept_lens_pool = None
     backend.prefill_graph_metadata = None
     backend.kernel_dispatcher = GDNKernelDispatcher(
-        LinearAttnKernelBackend.TRITON,
-        LinearAttnKernelBackend.TRITON,
-        LinearAttnKernelBackend.TRITON,
+        LinearAttnKernelBackend.TRITON, prefill, LinearAttnKernelBackend.TRITON
     )
     return backend
 
@@ -143,6 +147,9 @@ def _batch(extend_lens, prefix_lens, track=None):
 
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestGDNPrefillGraph(CustomTestCase):
+    prefill = LinearAttnKernelBackend.TRITON
+    track = True
+
     def _setup(self, ssm_dtype):
         self.layer = _layer()
         g = torch.Generator(device="cuda").manual_seed(11)
@@ -155,7 +162,7 @@ class TestGDNPrefillGraph(CustomTestCase):
             )
             * 0.05
         ).to(ssm_dtype)
-        self.backend = _backend(self.conv_pool, self.ssm_pool)
+        self.backend = _backend(self.conv_pool, self.ssm_pool, self.prefill)
         # Static inputs the captured graph reads.
         self.mixed = torch.zeros(BUCKET, DIM, device="cuda", dtype=torch.bfloat16)
         self.a = torch.zeros(BUCKET, V_HEADS, device="cuda", dtype=torch.bfloat16)
@@ -187,7 +194,7 @@ class TestGDNPrefillGraph(CustomTestCase):
         meta = GDNPrefillGraphMetadata.allocate(
             num_tokens=BUCKET,
             max_seqs_cap=MAX_SEQS,
-            track=True,
+            track=self.track,
             cache_index_dtype=torch.int32,
             device=torch.device("cuda"),
         )
@@ -229,7 +236,7 @@ class TestGDNPrefillGraph(CustomTestCase):
 
         # Eager reference on cloned pools.
         ref_conv, ref_ssm = self.conv_pool.clone(), self.ssm_pool.clone()
-        ref_backend = _backend(ref_conv, ref_ssm)
+        ref_backend = _backend(ref_conv, ref_ssm, self.prefill)
         ref_batch = _batch(lens, prefixes, track=track)
         ref_backend.init_forward_metadata(ref_batch)
         ref_out = ref_backend.forward_extend(
@@ -244,10 +251,20 @@ class TestGDNPrefillGraph(CustomTestCase):
         graph.replay()
         torch.cuda.synchronize()
 
-        self.assertTrue(torch.equal(out[:, :total], ref_out[:, :total]))
         self.assertTrue(bool((out[:, total:] == 0).all()), "padded rows not zeroed")
         self.assertTrue(torch.equal(self.conv_pool, ref_conv), "conv pool differs")
-        self.assertTrue(torch.equal(self.ssm_pool, ref_ssm), "ssm pool differs")
+        if self._rounding_only(lens=lens, track=track):
+            torch.testing.assert_close(out[:, :total], ref_out[:, :total], **TAIL_TOL)
+            torch.testing.assert_close(self.ssm_pool, ref_ssm, **TAIL_TOL)
+        else:
+            self.assertTrue(torch.equal(out[:, :total], ref_out[:, :total]))
+            self.assertTrue(torch.equal(self.ssm_pool, ref_ssm), "ssm pool differs")
+
+    def _rounding_only(self, *, lens, track):
+        return track is None and lens[-1] == 1
+
+    def _supported(self, ssm_dtype):
+        return True
 
     def test_replays_match_eager(self):
         cases = [
@@ -263,11 +280,19 @@ class TestGDNPrefillGraph(CustomTestCase):
             ),
             ([200, 11], [0, 0], None),
             ([1], [900], None),
+            # Mixed: two prefill rows, then decode rows with cached prefixes.
+            ([120, 33] + [1] * 12, [0, 64] + list(range(100, 1300, 100)), None),
+            # A tracked batch keeps its 1-token rows in the chunked rule.
+            ([100, 1, 1], [0, 10, 20], {0: 64}),
         ]
         for ssm_dtype in (torch.float32, torch.bfloat16):
             self._setup(ssm_dtype)
+            if not self._supported(ssm_dtype):
+                continue
             meta, graph, out = self._capture()
             for i, (lens, prefixes, track) in enumerate(cases):
+                if track is not None and not self.track:
+                    continue
                 with self.subTest(ssm_dtype=ssm_dtype, case=i):
                     self._check_replay(
                         meta,
@@ -278,6 +303,27 @@ class TestGDNPrefillGraph(CustomTestCase):
                         track=track,
                         seed=100 + i,
                     )
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
+    "the FlashInfer graph extend is SM100 only",
+)
+class TestGDNPrefillGraphFlashInfer(TestGDNPrefillGraph):
+    """The FlashInfer head kernel in the captured bucket against eager FlashInfer.
+    The graph splits off the 1-token tail at any count, eager only from 16 rows,
+    so outputs agree to rounding; prefix-cache tracking is unsupported."""
+
+    prefill = LinearAttnKernelBackend.FLASHINFER
+    track = False
+
+    def _rounding_only(self, *, lens, track):
+        return True
+
+    def _supported(self, ssm_dtype):
+        kernel = self.backend.kernel_dispatcher.extend_kernel
+        self.assertTrue(kernel.supports_graph_extend(self.ssm_pool), str(ssm_dtype))
+        return True
 
 
 if __name__ == "__main__":
