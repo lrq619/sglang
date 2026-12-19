@@ -24,8 +24,24 @@ def _kernel():
     kernel._aligned_parameter_cache = {}
     kernel._alignment_fallback_warned = False
 
+    kernel.initial_states_seen = []
+
     def prefill(**kw):
-        kw["output_state"].copy_(kw["initial_state"] + 2)
+        # Models FlashInfer's packed and pool-indexed contracts: an indexed read
+        # row of -1 starts from zero, and a write row of -1 is skipped.
+        read_rows = kw.get("state_indices")
+        if read_rows is None:
+            initial = kw["initial_state"]
+            kw["output_state"].copy_(initial + 2)
+        else:
+            live = (read_rows >= 0).view(-1, 1, 1, 1)
+            initial = torch.where(
+                live, kw["initial_state"][read_rows.clamp_min(0).long()], 0
+            )
+            for row, state in zip(kw["output_state_indices"].tolist(), initial + 2):
+                if row >= 0:
+                    kw["output_state"][row] = state
+        kernel.initial_states_seen.append(initial.clone())
         return torch.zeros_like(kw["v"]), kw["output_state"]
 
     kernel._prefill_fn = prefill
@@ -90,8 +106,10 @@ class TestLinearStateStaging(CustomTestCase):
         as padding, so a request staged at row 0 would get no state."""
         pool = _strided_pool()
         copy = pool[torch.tensor([5])].contiguous()
-        _extend(_kernel(), copy, torch.tensor([0], dtype=torch.int32), num_seqs=1)
-        self.assertEqual(torch.count_nonzero(copy), 0)
+        kernel = _kernel()
+        _extend(kernel, copy, torch.tensor([0], dtype=torch.int32), num_seqs=1)
+        (initial,) = kernel.initial_states_seen
+        self.assertEqual(torch.count_nonzero(initial), 0)
 
 
 if __name__ == "__main__":

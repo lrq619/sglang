@@ -760,6 +760,24 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     forward_batch, self.forward_metadata, self.device
                 )
         self._init_prefill_conv_block_table(forward_batch)
+        self._init_single_token_tail(forward_batch)
+
+    def _init_single_token_tail(self, forward_batch: ForwardBatch) -> None:
+        metadata = self.forward_metadata
+        metadata.num_single_token_tail_seqs = 0
+        metadata.single_token_tail_start = 0
+        if forward_batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED):
+            return
+        seq_lens = forward_batch.extend_seq_lens_cpu
+        if seq_lens is None or len(seq_lens) != metadata.query_start_loc.numel() - 1:
+            return
+        num_tail = 0
+        for length in reversed(seq_lens):
+            if length != 1:
+                break
+            num_tail += 1
+        metadata.num_single_token_tail_seqs = num_tail
+        metadata.single_token_tail_start = sum(seq_lens) - num_tail
 
     def _init_prefill_conv_block_table(self, forward_batch: ForwardBatch) -> None:
         metadata = self.forward_metadata
@@ -1464,6 +1482,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ),
                 output=kwargs.get("linear_attn_output"),
                 layer_id=layer.layer_id,
+                num_single_token_tail_seqs=forward_metadata.num_single_token_tail_seqs,
+                single_token_tail_start=forward_metadata.single_token_tail_start,
                 extend_prefix_lens=forward_batch.extend_prefix_lens,
                 track_state=h_track_buf,
                 track_chunk_idx=(

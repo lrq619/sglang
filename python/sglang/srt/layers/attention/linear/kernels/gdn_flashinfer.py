@@ -122,6 +122,24 @@ def maybe_build_flashinfer_checkpoint_plan(
     forward_metadata.state_checkpoint_every_n_tokens = checkpoint_every_n_tokens
 
 
+# Measured on H100 with Qwen3.8-27B: below 16 decode rows, a mixed step is
+# host-bound and the extra recurrent launch costs more than the chunk rows it saves.
+_SPLIT_TAIL_MIN_SEQS = 16
+
+
+def _splits_single_token_tail(*, num_tail_seqs: int, num_seqs: int) -> bool:
+    # An all-tail batch skips the chunked kernel, which is cheaper at any size.
+    return num_tail_seqs > 0 and (
+        num_tail_seqs == num_seqs or num_tail_seqs >= _SPLIT_TAIL_MIN_SEQS
+    )
+
+
+def _pool_slot_indices(cache_indices: torch.Tensor) -> torch.Tensor:
+    # Slot 0 is the padding sink; -1 makes the kernels read a zero state and
+    # skip the final-state write, matching gather_pool_states' masking.
+    return torch.where(cache_indices > 0, cache_indices, -1).to(torch.int32)
+
+
 def _get_flashinfer_gdn_kernels():
     """Lazy import for FlashInfer GDN prefill, decode and verify (MTP) kernels.
 
@@ -218,6 +236,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             tuple, tuple[torch.Tensor, torch.Tensor]
         ] = {}
         self._verify_intermediate_buffers: dict[tuple, torch.Tensor] = {}
+        self._unit_cu_seqlens_cache: dict[int, torch.Tensor] = {}
         self._alignment_fallback_warned = False
         # FlashInfer writes through mutable state/workspace pointers, so misaligned
         # inputs must fall back to Triton rather than use temporary copies.
@@ -499,6 +518,8 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         state_checkpoint_cu_starts: Optional[torch.Tensor] = None,
         num_state_checkpoints: int = 0,
         state_checkpoint_every_n_tokens: int = 0,
+        num_single_token_tail_seqs: int = 0,
+        single_token_tail_start: int = 0,
         **kwargs,
     ) -> tuple:
         from sglang.kernels.ops.attention.fla.l2norm import (
@@ -539,15 +560,166 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         alpha_fi = torch.exp(g[0].to(torch.float32))
         beta_fi = beta[0].to(torch.float32)
 
+        cu_seqlens = query_start_loc.to(torch.int64)
+        prefill_kwargs = dict(
+            q=q_fi,
+            k=k_fi,
+            v=v_fi,
+            g=alpha_fi,
+            beta=beta_fi,
+            scale=None,
+            output_final_state=True,
+            cu_seqlens=cu_seqlens,
+            use_qk_l2norm_in_kernel=False,
+            output=output_fi,
+            checkpoint_cu_starts=state_checkpoint_cu_starts,
+            checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
+        )
+        if self._extend_reads_pool_in_place(ssm_states):
+            if num_state_checkpoints == 0 and _splits_single_token_tail(
+                num_tail_seqs=num_single_token_tail_seqs,
+                num_seqs=cache_indices.shape[0],
+            ):
+                output_fi = self._extend_in_place_split_tail(
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    g_log=g[0],
+                    num_tail_seqs=num_single_token_tail_seqs,
+                    tail_start=single_token_tail_start,
+                    prefill_kwargs=prefill_kwargs,
+                )
+                state_checkpoints = None
+            else:
+                output_fi, state_checkpoints = self._extend_in_place(
+                    ssm_states=ssm_states,
+                    cache_indices=cache_indices,
+                    num_state_checkpoints=num_state_checkpoints,
+                    prefill_kwargs=prefill_kwargs,
+                )
+        else:
+            output_fi, state_checkpoints = self._extend_gather_scatter(
+                ssm_states=ssm_states,
+                cache_indices=cache_indices,
+                num_state_checkpoints=num_state_checkpoints,
+                prefill_kwargs=prefill_kwargs,
+            )
+
+        # Output: [seq, HV, V] -> [1, seq, HV, V]
+        core_attn_out = output_fi.view(1, total_seq_len, num_v_heads, head_v_dim)
+
+        # Match Triton's [1, checkpoints, H, V, K] intermediate-state layout.
+        h = state_checkpoints.unsqueeze(0) if state_checkpoints is not None else None
+        return core_attn_out, None, h
+
+    def _extend_reads_pool_in_place(self, ssm_states: torch.Tensor) -> bool:
+        # The SM90 prefill kernel computes in fp32 state; other pool dtypes and
+        # strided pools keep the packed gather/scatter path.
+        return (
+            not self.use_state_pool
+            and ssm_states.dtype == torch.float32
+            and ssm_states.is_contiguous()
+        )
+
+    def _extend_in_place_split_tail(
+        self,
+        *,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        g_log: torch.Tensor,
+        num_tail_seqs: int,
+        tail_start: int,
+        prefill_kwargs: dict,
+    ) -> torch.Tensor:
+        # A mixed batch's decode rows are its trailing 1-token sequences; the
+        # chunked kernel pays a whole chunk per row, so they take the recurrent
+        # single-step kernel, which updates the pool in place the same way.
+        from sglang.kernels.ops.attention.fla.fused_recurrent import (
+            fused_recurrent_gated_delta_rule_update_fwd,
+        )
+
+        slot_indices = _pool_slot_indices(cache_indices)
+        num_head_seqs = slot_indices.shape[0] - num_tail_seqs
+        tail_end = tail_start + num_tail_seqs
+        q, k, v = prefill_kwargs["q"], prefill_kwargs["k"], prefill_kwargs["v"]
+        output = prefill_kwargs["output"]
+        if output is None:
+            output = v.new_empty(v.shape)
+        if num_head_seqs > 0:
+            head_kwargs = dict(prefill_kwargs)
+            for name in ("q", "k", "v", "g", "beta"):
+                head_kwargs[name] = prefill_kwargs[name][:tail_start]
+            head_kwargs["output"] = output[:tail_start]
+            head_kwargs["cu_seqlens"] = prefill_kwargs["cu_seqlens"][
+                : num_head_seqs + 1
+            ]
+            head_slots = slot_indices[:num_head_seqs]
+            self._prefill_fn(
+                **head_kwargs,
+                initial_state=ssm_states,
+                output_state=ssm_states,
+                state_indices=head_slots,
+                output_state_indices=head_slots,
+                state_checkpoints=None,
+            )
+        tail_out = fused_recurrent_gated_delta_rule_update_fwd(
+            q=q[None, tail_start:tail_end],
+            k=k[None, tail_start:tail_end],
+            v=v[None, tail_start:tail_end],
+            g=g_log[None, tail_start:tail_end].to(torch.float32),
+            beta=prefill_kwargs["beta"][None, tail_start:tail_end],
+            scale=q.shape[-1] ** -0.5,
+            initial_state_source=ssm_states,
+            initial_state_indices=slot_indices[num_head_seqs:],
+            cu_seqlens=self._unit_cu_seqlens(num_tail_seqs, device=q.device),
+        )
+        output[tail_start:tail_end].copy_(tail_out.view(num_tail_seqs, *v.shape[1:]))
+        return output
+
+    def _unit_cu_seqlens(self, num_seqs: int, *, device: torch.device) -> torch.Tensor:
+        cu_seqlens = self._unit_cu_seqlens_cache.get(num_seqs)
+        if cu_seqlens is None:
+            cu_seqlens = torch.arange(num_seqs + 1, device=device, dtype=torch.int64)
+            self._unit_cu_seqlens_cache[num_seqs] = cu_seqlens
+        return cu_seqlens
+
+    def _extend_in_place(
+        self,
+        *,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        num_state_checkpoints: int,
+        prefill_kwargs: dict,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+        slot_indices = _pool_slot_indices(cache_indices)
+        state_checkpoints = (
+            ssm_states.new_empty((num_state_checkpoints, *ssm_states.shape[1:]))
+            if num_state_checkpoints > 0
+            else None
+        )
+        output_fi, _ = self._prefill_fn(
+            **prefill_kwargs,
+            initial_state=ssm_states,
+            output_state=ssm_states,
+            state_indices=slot_indices,
+            output_state_indices=slot_indices,
+            state_checkpoints=state_checkpoints,
+        )
+        return output_fi, state_checkpoints
+
+    def _extend_gather_scatter(
+        self,
+        *,
+        ssm_states: torch.Tensor,
+        cache_indices: torch.Tensor,
+        num_state_checkpoints: int,
+        prefill_kwargs: dict,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         ssm_cache_indices, live_rows, initial_state_fi = gather_pool_states(
             ssm_states, cache_indices
         )
         if not self.use_state_pool or self._prefill_needs_fp32_state:
             initial_state_fi = initial_state_fi.to(torch.float32)
-        cu_seqlens = query_start_loc.to(torch.int64)
-
         # Keep final state and checkpoints in the same kernel state dtype.
-        output_state_fi = torch.empty_like(initial_state_fi)
         state_checkpoints = (
             initial_state_fi.new_empty(
                 (num_state_checkpoints, *initial_state_fi.shape[1:])
@@ -556,32 +728,13 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             else None
         )
         output_fi, output_state_fi = self._prefill_fn(
-            q=q_fi,
-            k=k_fi,
-            v=v_fi,
-            g=alpha_fi,
-            beta=beta_fi,
-            scale=None,
+            **prefill_kwargs,
             initial_state=initial_state_fi,
-            output_final_state=True,
-            cu_seqlens=cu_seqlens,
-            use_qk_l2norm_in_kernel=False,
-            output=output_fi,
-            output_state=output_state_fi,
+            output_state=torch.empty_like(initial_state_fi),
             state_checkpoints=state_checkpoints,
-            checkpoint_cu_starts=state_checkpoint_cu_starts,
-            checkpoint_every_n_tokens=state_checkpoint_every_n_tokens,
         )
-
-        # Write back state to pool
         scatter_pool_states(ssm_states, ssm_cache_indices, live_rows, output_state_fi)
-
-        # Output: [seq, HV, V] -> [1, seq, HV, V]
-        core_attn_out = output_fi.view(1, total_seq_len, num_v_heads, head_v_dim)
-
-        # Match Triton's [1, checkpoints, H, V, K] intermediate-state layout.
-        h = state_checkpoints.unsqueeze(0) if state_checkpoints is not None else None
-        return core_attn_out, None, h
+        return output_fi, state_checkpoints
 
     # ---- target_verify (MTP) ----
 

@@ -65,6 +65,10 @@ class ForwardMetadata:
     # h_track_buf snapshot (KDA path) with plain integer indexing, so the
     # copy into the track slots does not nonzero()-sync the stream.
     track_ssm_h_batch_src: Optional[torch.Tensor] = None
+    # Trailing run of 1-token sequences in an extend/mixed batch (the decode rows
+    # of a MIXED batch), and the token offset where it starts; 0 when unknown.
+    num_single_token_tail_seqs: int = 0
+    single_token_tail_start: int = 0
     state_checkpoint_cu_starts: Optional[torch.Tensor] = None
     num_state_checkpoints: int = 0
     state_checkpoint_every_n_tokens: int = 0
