@@ -17,7 +17,12 @@ from sglang.srt.managers.io_struct import (
     SetInternalStateReqOutput,
 )
 from sglang.srt.managers.scheduler_components.memory_usage import build_memory_usage
-from sglang.srt.runtime_context import get_context, get_exec, get_parallel
+from sglang.srt.runtime_context import (
+    get_context,
+    get_exec,
+    get_parallel,
+    get_schedule,
+)
 from sglang.srt.server_args import compute_world_size, redact_server_args_secrets
 from sglang.srt.utils.msgspec_utils import msgspec_to_builtins
 
@@ -183,6 +188,9 @@ class SchedulerInternalStateController:
             "dspark_clear_info_records": _UpdateHandler(
                 self._validate_dspark_clear_records, self._apply_dspark_clear_records
             ),
+            "chunked_prefill_size": _UpdateHandler(
+                self._validate_chunked_prefill_size, self._apply_chunked_prefill_size
+            ),
         }
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
@@ -225,6 +233,25 @@ class SchedulerInternalStateController:
         self.scheduler.draft_worker.set_dspark_forced_budget_frac(
             None if value is None else float(value)
         )
+
+    def _validate_chunked_prefill_size(self, key: str, value: Any) -> None:
+        # Prefill CUDA graphs, buffers and max_prefill_tokens are sized from the
+        # startup chunk, so only lowering it at runtime is safe.
+        startup = get_schedule().chunked_prefill_size
+        if self.scheduler.chunked_prefill_size is None or startup is None:
+            raise UpdateRejected(f"{key} requires chunked prefill to be enabled.")
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise UpdateRejected(f"{key} must be an integer, got {value!r}.")
+        if not 1 <= value <= startup:
+            raise UpdateRejected(
+                f"{key} must be in [1, {startup}] (the startup value), got {value}."
+            )
+
+    def _apply_chunked_prefill_size(self, key: str, value: Any) -> None:
+        # A scheduler command, not a server arg: the scheduler caches the chunk at
+        # init, and the startup value stays the upper bound for later updates.
+        self.scheduler.chunked_prefill_size = value
+        logger.info(f"chunked_prefill_size set to {value} at runtime")
 
     def _validate_dspark_clear_records(self, key: str, value: Any) -> None:
         self._require_dspark_worker(key, "clear_info_records")
