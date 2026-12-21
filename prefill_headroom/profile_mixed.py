@@ -1,9 +1,6 @@
-"""Capture torch-profiler traces of decode-only and mixed steps.
-
-For each (B, p): start B decoding requests at context L, start the profiler
-for --num-steps forwards, and inject p-token probes (max_new_tokens=1) every
---gap decode steps so the trace holds both DECODE bs=B and MIXED bs=B+1 steps.
-Traces land in <run_dir>/profiles/B{B}_L{L}_p{p}/.
+"""Capture torch-profiler traces of steady mixed steps: B decode streams at
+context L, with the chunk budget pinned to B + p and a prefill queue kept full
+(p=0 means decode only). One trace directory per (B, L, p).
 """
 
 import argparse
@@ -11,81 +8,108 @@ import asyncio
 import glob
 import os
 import random
-import sys
 import time
 
 import aiohttp
+from mixed_power import prefill_feeder, set_chunk
+from probe import FpmCollector, rand_ids, stream_req, wait_tokens
 
-sys.path.insert(0, os.path.dirname(__file__))
-from probe import probe_req, rand_ids, stream_req, wait_tokens  # noqa: E402
 
-
-async def profile_one(args, B, L, p, rng):
-    url = f"http://127.0.0.1:{args.port}"
-    out_dir = os.path.abspath(f"{args.run_dir}/profiles/B{B}_L{L}_p{p}")
+async def capture(session, url, out_dir, label, num_steps):
     os.makedirs(out_dir, exist_ok=True)
+    body = dict(
+        output_dir=out_dir,
+        num_steps=num_steps,
+        activities=["CPU", "GPU"],
+        with_stack=False,
+        record_shapes=False,
+        profile_prefix=label,
+    )
+    async with session.post(url + "/start_profile", json=body) as resp:
+        await resp.read()
+    t0 = time.time()
+    while not glob.glob(f"{out_dir}/{label}*.trace.json*"):
+        if time.time() - t0 > 300:
+            raise TimeoutError(f"no trace for {label}")
+        await asyncio.sleep(1.0)
+    await asyncio.sleep(3.0)  # let the writer finish the file
+    print(f"[{label}] trace in {out_dir}", flush=True)
+
+
+async def run_case(args, B, L, ps, rng, fpm):
+    url = f"http://127.0.0.1:{args.port}"
+    n_fill_steps = -(-B * L // (args.chunk - B))
+    max_new = n_fill_steps + len(ps) * 400 + 1000
+    timeout = aiohttp.ClientTimeout(total=None)
     conn = aiohttp.TCPConnector(limit=0)
-    async with aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=None), connector=conn
-    ) as s:
+    async with aiohttp.ClientSession(timeout=timeout, connector=conn) as session:
+        await set_chunk(session, url, args.chunk)
         streams = [[] for _ in range(B)]
         tasks = [
             asyncio.create_task(
                 stream_req(
-                    s,
-                    url,
-                    rand_ids(L, rng),
-                    2000,
-                    streams[i],
-                    f"prof{B}_{L}_{p}_{i}_{time.time()}",
+                    session, url, rand_ids(L, rng), max_new, streams[i],
+                    f"prof{B}_{L}_{i}_{time.time()}",
                 )
             )
             for i in range(B)
         ]
-        for st in streams:
-            await wait_tokens(st, 3)
-        ref = streams[0]
-        await wait_tokens(ref, ref[-1][1] + 20)
-        async with s.post(
-            url + "/start_profile",
-            json=dict(
-                output_dir=out_dir,
-                num_steps=args.num_steps,
-                activities=["CPU", "GPU"],
-                profile_prefix=f"B{B}_p{p}",
-            ),
-        ) as r:
-            print(await r.text(), flush=True)
-        for _ in range(args.num_probes):
-            await wait_tokens(ref, ref[-1][1] + args.gap)
-            await probe_req(s, url, rand_ids(p, rng))
-        await wait_tokens(ref, ref[-1][1] + args.num_steps)  # profiler stops by itself
+        for s in streams:
+            await wait_tokens(s, 3, timeout=1800)
+        stop = asyncio.Event()
+        feeder = None
+        for p in ps:
+            await set_chunk(session, url, B + p if p > 0 else args.chunk)
+            if p > 0 and feeder is None:
+                feeder = asyncio.create_task(
+                    prefill_feeder(session, url, rng, args.prefill_len, 3, stop)
+                )
+            await asyncio.sleep(1.0)
+            fpm.drain()
+            await asyncio.sleep(args.settle_s)
+            recs = [r for r in fpm.drain() if r["n_decode"] >= B]
+            gpu = sorted(r["gpu_s"] * 1e3 for r in recs)
+            span = recs[-1]["t_recv"] - recs[0]["t_recv"] if len(recs) > 1 else 0
+            print(
+                f"[B={B} L={L} p={p}] before capture: {len(recs)} steps, FPM gpu p50 "
+                f"{gpu[len(gpu) // 2] if gpu else 0:.2f} ms, step interval "
+                f"{1e3 * span / max(len(recs) - 1, 1):.2f} ms",
+                flush=True,
+            )
+            label = f"B{B}_L{L}_p{p}{args.tag}"
+            await capture(
+                session, url, os.path.abspath(f"{args.out}/{label}"), label,
+                args.num_steps,
+            )
+        stop.set()
+        await set_chunk(session, url, args.chunk)
+        if feeder is not None:
+            await asyncio.wait_for(feeder, timeout=120)
         for t in tasks:
             t.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
-    for _ in range(120):  # trace export happens after the last profiled step
-        if glob.glob(f"{out_dir}/*.json.gz") or glob.glob(f"{out_dir}/*.json"):
-            break
-        await asyncio.sleep(1)
-    await asyncio.sleep(5)
-    print(f"[B={B} L={L} p={p}] -> {os.listdir(out_dir)}", flush=True)
+    await asyncio.sleep(5.0)
 
 
 async def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--run-dir", required=True)
+    ap.add_argument("--out", required=True)
     ap.add_argument("--port", type=int, default=30000)
-    ap.add_argument(
-        "--cases", required=True, help="BxLxp list, e.g. 1x4096x1,32x4096x128"
-    )
-    ap.add_argument("--num-steps", type=int, default=60)
-    ap.add_argument("--num-probes", type=int, default=5)
-    ap.add_argument("--gap", type=int, default=6)
+    ap.add_argument("--cases", required=True, help="BxL:p1,p2;BxL:p1 (p=0 decode only)")
+    ap.add_argument("--chunk", type=int, default=2048)
+    ap.add_argument("--prefill-len", type=int, default=4096)
+    ap.add_argument("--settle-s", type=float, default=3.0)
+    ap.add_argument("--num-steps", type=int, default=12)
+    ap.add_argument("--run-dir", required=True, help="server run dir with fpm_endpoint.txt")
+    ap.add_argument("--tag", default="")
     args = ap.parse_args()
     rng = random.Random(1)
-    for case in args.cases.split(","):
-        B, L, p = (int(x) for x in case.split("x"))
-        await profile_one(args, B, L, p, rng)
+    endpoint = open(f"{args.run_dir}/servers/fpm_endpoint.txt").read().strip() + ".0"
+    fpm = FpmCollector(endpoint)
+    for case in args.cases.split(";"):
+        shape, ps = case.split(":")
+        B, L = (int(x) for x in shape.split("x"))
+        await run_case(args, B, L, [int(x) for x in ps.split(",")], rng, fpm)
 
 
 if __name__ == "__main__":

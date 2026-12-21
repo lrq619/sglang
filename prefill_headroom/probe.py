@@ -119,7 +119,10 @@ async def run_shape(args, B, L, fpm, rng, out_dir):
     n_probe_steps = (
         len(probe_lens) * args.reps * (args.gap + 8)
     )  # a probe round trip spans a few decode steps
-    max_new = args.baseline_steps + n_probe_steps + 200
+    # Mixed chunking decodes the early streams on every prefill step of the
+    # later ones, so those steps come out of the same token budget.
+    n_fill_steps = -(-B * L // (args.chunk - B))
+    max_new = n_fill_steps + args.baseline_steps + n_probe_steps + 200
     os.makedirs(out_dir, exist_ok=True)
     fpm.drain()
 

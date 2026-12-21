@@ -116,6 +116,17 @@ def _native_fp4_prefill_output_capacity(
 # Query rows per CTA (upper bound) whose partial O (FP32) and (max, sum) float2 a
 # trtllm-gen multi-CTA KV split keeps in the workspace.
 _KV_SPLIT_SCRATCH_ROWS_PER_CTA = 128
+# Mixed batches whose longest extend row is at most this many tokens run each
+# extend token as its own one-token decode row. Arbitrary cap; it bounds the
+# extra decode rows the multi-CTA counter buffer is sized for.
+_MIXED_TOKEN_ROWS_MAX_Q_LEN = 32
+# Measured on B300 (fp8 KV, head_dim 256): one decode launch picks a single KV
+# split count, so past this kv length a row gets a launch of its own; extend
+# rows past it keep the context kernel instead of re-reading their kv per token.
+_MIXED_TOKEN_ROWS_MAX_SHARED_KV = 16384
+# Measured on B300: with a long decode row, one ragged decode launch beats a
+# launch per kv-length class while its query tile stays small (GQA 6 x 8 rows).
+_MIXED_RAGGED_DECODE_MAX_Q_LEN = 8
 
 
 def _full_attn_kv_split_sm_count(
@@ -199,6 +210,13 @@ class TRTLLMMHAMetadata:
     # Prefix before trailing one-token requests; -1 means there is no decode tail.
     mixed_prefill_reqs: int = -1
     mixed_prefill_tokens: int = 0
+    # Leading tokens of a mixed batch as one-token decode rows: the row of a
+    # token that is j-th of an n-token extend over kv length L sees L - n + 1 + j
+    # keys. Covers either every token or only those of the extend requests.
+    mixed_token_seqlens: torch.Tensor = None
+    mixed_token_page_table: torch.Tensor = None
+    # Mixed batch in one ragged decode launch (per-request q lengths).
+    mixed_ragged_decode: bool = False
     # fmha_v2 prefill: the (row, column) of each page-table entry the batch
     # reads, in copy order, and the block table over that copy.
     fmha_v2_copy_rows: torch.Tensor = None
@@ -446,7 +464,9 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
             make_persistent_multi_ctas_kv_counter_buffer(
                 torch.device(self.device),
                 num_q_heads=config.num_attention_heads,
-                max_batch_size=(model_runner.max_running_requests + 1)
+                max_batch_size=(
+                    model_runner.max_running_requests + _MIXED_TOKEN_ROWS_MAX_Q_LEN
+                )
                 * max(1, self.speculative_num_draft_tokens or 1),
             )
         )
@@ -656,6 +676,43 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
         if self._swa_kv_pool is None:
             return None
         return torch.zeros(max_bs, max_num_pages, dtype=torch.int32, device=self.device)
+
+    def _maybe_build_mixed_token_rows(
+        self, metadata: TRTLLMMHAMetadata, forward_batch: ForwardBatch
+    ) -> None:
+        prefix_reqs = metadata.mixed_prefill_reqs
+        if forward_batch.extend_prefix_lens_cpu is None:
+            return
+        kv_lens = [
+            prefix + extend
+            for prefix, extend in zip(
+                forward_batch.extend_prefix_lens_cpu, forward_batch.extend_seq_lens_cpu
+            )
+        ]
+        if max(kv_lens[:prefix_reqs]) > _MIXED_TOKEN_ROWS_MAX_SHARED_KV:
+            return
+        if max(kv_lens[prefix_reqs:]) <= _MIXED_TOKEN_ROWS_MAX_SHARED_KV:
+            num_reqs = len(kv_lens)
+        elif metadata.max_seq_len_q <= _MIXED_RAGGED_DECODE_MAX_Q_LEN:
+            metadata.mixed_ragged_decode = True
+            return
+        else:
+            num_reqs = prefix_reqs
+        num_tokens = sum(forward_batch.extend_seq_lens_cpu[:num_reqs])
+        device = metadata.cache_seqlens_int32.device
+        q_lens = forward_batch.extend_seq_lens[:num_reqs]
+        req = torch.repeat_interleave(
+            torch.arange(num_reqs, device=device),
+            q_lens,
+            output_size=num_tokens,
+        )
+        # Tokens left in the token's own row after it.
+        q_end = torch.cumsum(q_lens, dim=0)[req]
+        tokens_after = q_end - 1 - torch.arange(num_tokens, device=device)
+        metadata.mixed_token_seqlens = (
+            metadata.cache_seqlens_int32[req] - tokens_after
+        ).to(torch.int32)
+        metadata.mixed_token_page_table = metadata.page_table[req]
 
     def _fill_page_table_device(
         self,
@@ -1506,6 +1563,12 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                 metadata, forward_batch.req_pool_indices, metadata.cache_seqlens_int32
             )
         self._maybe_build_cp_zigzag_page_tables(metadata, forward_batch)
+        if (
+            metadata.mixed_prefill_reqs > 0
+            and metadata.max_seq_len_q <= _MIXED_TOKEN_ROWS_MAX_Q_LEN
+            and metadata.swa_page_table is None
+        ):
+            self._maybe_build_mixed_token_rows(metadata, forward_batch)
 
         if self._needs_encoder_only_expand(forward_batch.forward_mode, metadata):
             row_map = (
@@ -2134,33 +2197,69 @@ class TRTLLMHAAttnBackend(FlashInferAttnBackend):
                     if out is None:
                         # FP8 Q/KV still produces attention output in model dtype.
                         out = torch.empty_like(q, dtype=self.q_data_type)
-                    if prefix_reqs:
-                        _trtllm_context_attn(
-                            q[:prefix_tokens],
-                            self.forward_metadata.cu_seqlens_q[: prefix_reqs + 1],
-                            self.forward_metadata.cache_seqlens_int32[:prefix_reqs],
-                            self.forward_metadata.max_seq_len_q,
-                            cu_seqlens_kv=self.forward_metadata.cu_seqlens_k[
-                                : prefix_reqs + 1
-                            ],
-                            out=out[:prefix_tokens],
-                            page_table_override=page_table[:prefix_reqs],
+                    token_seqlens = self.forward_metadata.mixed_token_seqlens
+                    if self.forward_metadata.mixed_ragged_decode:
+                        flashinfer.decode.trtllm_batch_decode_with_kv_cache(
+                            query=q,
+                            kv_cache=kv_cache,
+                            workspace_buffer=self.workspace_buffer,
+                            block_tables=page_table,
+                            seq_lens=self.forward_metadata.cache_seqlens_int32,
+                            max_seq_len=self.max_context_len,
+                            bmm1_scale=bmm1_scale,
+                            bmm2_scale=bmm2_scale,
+                            window_left=layer.sliding_window_size,
+                            sinks=attention_sink,
+                            skip_softmax_threshold_scale_factor=envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get(),
+                            out=out,
+                            q_len_per_req=None,
+                            max_q_len=self.forward_metadata.max_seq_len_q,
+                            cum_seq_lens_q=self.forward_metadata.cu_seqlens_q,
+                            multi_ctas_kv_counter_buffer=self._multi_ctas_kv_counter_buffer,
                         )
-                    # Eager DP batches can pad Q without adding requests.
-                    tail_end = prefix_tokens + (
-                        self.forward_metadata.cache_seqlens_int32.shape[0] - prefix_reqs
-                    )
-                    self._run_fixed_q_len_decode(
-                        q[prefix_tokens:tail_end],
-                        kv_cache,
-                        page_table[prefix_reqs:],
-                        self.forward_metadata.cache_seqlens_int32[prefix_reqs:],
-                        bmm1_scale=bmm1_scale,
-                        bmm2_scale=bmm2_scale,
-                        window_left=layer.sliding_window_size,
-                        sinks=attention_sink,
-                        out=out[prefix_tokens:tail_end],
-                    )
+                    elif token_seqlens is not None:
+                        num_tokens = token_seqlens.shape[0]
+                        self._run_fixed_q_len_decode(
+                            q[:num_tokens],
+                            kv_cache,
+                            self.forward_metadata.mixed_token_page_table,
+                            token_seqlens,
+                            bmm1_scale=bmm1_scale,
+                            bmm2_scale=bmm2_scale,
+                            window_left=layer.sliding_window_size,
+                            sinks=attention_sink,
+                            out=out[:num_tokens],
+                        )
+                    if not self.forward_metadata.mixed_ragged_decode and (
+                        token_seqlens is None or num_tokens == prefix_tokens
+                    ):
+                        if prefix_reqs and token_seqlens is None:
+                            _trtllm_context_attn(
+                                q[:prefix_tokens],
+                                self.forward_metadata.cu_seqlens_q[: prefix_reqs + 1],
+                                self.forward_metadata.cache_seqlens_int32[:prefix_reqs],
+                                self.forward_metadata.max_seq_len_q,
+                                cu_seqlens_kv=self.forward_metadata.cu_seqlens_k[
+                                    : prefix_reqs + 1
+                                ],
+                                out=out[:prefix_tokens],
+                                page_table_override=page_table[:prefix_reqs],
+                            )
+                        # Eager DP batches can pad Q without adding requests.
+                        tail_end = prefix_tokens + (
+                            self.forward_metadata.cache_seqlens_int32.shape[0] - prefix_reqs
+                        )
+                        self._run_fixed_q_len_decode(
+                            q[prefix_tokens:tail_end],
+                            kv_cache,
+                            page_table[prefix_reqs:],
+                            self.forward_metadata.cache_seqlens_int32[prefix_reqs:],
+                            bmm1_scale=bmm1_scale,
+                            bmm2_scale=bmm2_scale,
+                            window_left=layer.sliding_window_size,
+                            sinks=attention_sink,
+                            out=out[prefix_tokens:tail_end],
+                        )
                     o = out
                 else:
                     o = _trtllm_context_attn(

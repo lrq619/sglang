@@ -282,3 +282,5 @@ artifacts/
 
 # Internal, non-published docs
 internal-docs/
+logs/
+prefill_headroom/

@@ -3,6 +3,10 @@ from typing import Optional, Tuple, Union
 import msgspec
 import torch
 
+from sglang.kernels.ops.attention.gdn_chunk_varlen import gdn_chunk_varlen
+from sglang.kernels.ops.attention.gdn_chunk_varlen import (
+    is_supported as is_chunk_varlen_supported,
+)
 from sglang.kernels.ops.attention.linear.fused_gdn_gating import fused_gdn_gating
 from sglang.kernels.ops.mamba.causal_conv1d_triton import (
     CAUSAL_CONV1D_FWD_BLOCK_M,
@@ -61,6 +65,10 @@ from sglang.srt.utils import is_cpu, is_cuda, is_hip, is_npu, is_xpu
 from sglang.srt.utils.device import is_pin_memory_available
 from sglang.srt.utils.log_utils import rank0_log
 
+# Measured on B300: in 8-token buckets gdn_chunk_varlen loses to the triton
+# recurrent kernel once the batch has more than one decode row.
+CHUNK_VARLEN_MIN_BUCKET_TOKENS = 12
+
 _is_hip = is_hip()
 
 if not is_cpu():
@@ -68,7 +76,8 @@ if not is_cpu():
         CHUNK_SIZE as FLA_CHUNK_SIZE,
     )
     from sglang.kernels.ops.attention.fla.fused_recurrent import (
-        fused_recurrent_gated_delta_rule_update_fwd,
+        fused_recurrent_gated_delta_rule_packed_varlen,
+        fused_recurrent_gated_delta_rule_tail_fwd,
     )
 
 if is_cuda() or is_hip() or is_xpu():
@@ -587,6 +596,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         )
         self._use_strided_target_verify_qkv = False
+        # The chunked varlen kernel uses sm_100 mma and is tuned on B300 only.
+        self.runs_chunk_varlen = (
+            is_cuda() and torch.cuda.get_device_capability()[0] == 10
+        )
         # A prefill batch never holds more requests than the pool.
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
@@ -1186,6 +1199,17 @@ class GDNAttnBackend(MambaAttnBackendBase):
             value.view(1, seq_len, layer.num_v_heads, layer.head_v_dim),
         )
 
+    def _chunk_varlen_fits(
+        self, layer: RadixLinearAttention, ssm_states: torch.Tensor
+    ) -> bool:
+        return self.runs_chunk_varlen and is_chunk_varlen_supported(
+            state_dtype=ssm_states.dtype,
+            num_q_heads=layer.num_q_heads,
+            num_v_heads=layer.num_v_heads,
+            head_k_dim=layer.head_k_dim,
+            head_v_dim=layer.head_v_dim,
+        )
+
     def _forward_extend_in_graph(
         self,
         *,
@@ -1193,6 +1217,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         mixed_qkv: torch.Tensor,
         a: torch.Tensor,
         b: torch.Tensor,
+        output: Optional[torch.Tensor],
     ) -> torch.Tensor:
         """forward_extend's plain-extend chain on a captured bucket's static
         tables, so every launch grid depends only on the bucket. Rows past the
@@ -1223,6 +1248,41 @@ class GDNAttnBackend(MambaAttnBackendBase):
             activation=layer.activation,
             block_table=meta.conv_block_table,
         ).transpose(0, 1)
+        if (
+            meta.runs_recurrent()
+            and meta.num_tokens >= CHUNK_VARLEN_MIN_BUCKET_TOKENS
+            and self._chunk_varlen_fits(layer, ssm_states)
+        ):
+            return gdn_chunk_varlen(
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                scale=layer.head_k_dim**-0.5,
+                state_pool=ssm_states,
+                state_indices=meta.cache_indices,
+                cu_seqlens=meta.cu_seqlens,
+                num_seqs=meta.num_seqs,
+                num_q_heads=layer.num_q_heads,
+                output=output,
+            )
+        if meta.runs_recurrent():
+            return fused_recurrent_gated_delta_rule_packed_varlen(
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                A_log=layer.A_log,
+                dt_bias=layer.dt_bias,
+                scale=layer.head_k_dim**-0.5,
+                state_pool=ssm_states,
+                state_indices=meta.cache_indices,
+                cu_seqlens=meta.cu_seqlens,
+                num_seqs=meta.num_seqs,
+                num_v_heads=layer.num_v_heads,
+                head_v_dim=layer.head_v_dim,
+                output=output,
+            )
         query, key, value = self._split_prefill_qkv(layer, mixed_qkv)
         g, beta = self._prefill_gates(layer, a, b)
         extend_kernel = self.kernel_dispatcher.extend_kernel
@@ -1254,18 +1314,18 @@ class GDNAttnBackend(MambaAttnBackendBase):
             chunk_offsets=meta.rule_chunk_offsets,
         )
         # chunk_fwd_o leaves the tail rows zero; the recurrent step fills them.
-        fused_recurrent_gated_delta_rule_update_fwd(
+        fused_recurrent_gated_delta_rule_tail_fwd(
             q=query.contiguous(),
             k=key.contiguous(),
             v=value.contiguous(),
             g=g,
             beta=beta,
             scale=query.shape[-1] ** -0.5,
-            initial_state_source=ssm_states,
-            initial_state_indices=meta.tail_slots,
-            use_qk_l2norm_in_kernel=True,
+            state_pool=ssm_states,
+            state_indices=meta.tail_slots,
             cu_seqlens=meta.tail_cu_seqlens,
             output=core_attn_out,
+            use_qk_l2norm_in_kernel=True,
         )
         if meta.track:
             gdn_track_ssm_state(
@@ -1296,7 +1356,11 @@ class GDNAttnBackend(MambaAttnBackendBase):
         is_target_verify = forward_batch.forward_mode.is_target_verify()
         if self.prefill_graph_metadata is not None and not is_target_verify:
             return self._forward_extend_in_graph(
-                layer=layer, mixed_qkv=mixed_qkv, a=a, b=b
+                layer=layer,
+                mixed_qkv=mixed_qkv,
+                a=a,
+                b=b,
+                output=kwargs.get("linear_attn_output"),
             )
         forward_metadata = self.forward_metadata
 

@@ -85,6 +85,15 @@ register_kernel(
 
 register_kernel(
     KernelSpec(
+        op="attention.gdn_chunk_varlen",
+        backend=KernelBackend.JIT,
+        target="sglang.kernels.ops.attention.gdn_chunk_varlen:gdn_chunk_varlen",
+        capabilities=CUDA_ONLY,
+    )
+)
+
+register_kernel(
+    KernelSpec(
         op="attention.dcp_push_combine",
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.dcp_push_combine:dcp_push_combine",

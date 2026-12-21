@@ -23,6 +23,7 @@ from sglang.srt.layers.attention.linear.gdn_backend import (
     GDNKernelDispatcher,
 )
 from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
+    RECURRENT_MAX_BUCKET_TOKENS,
     GDNPrefillGraphMetadata,
 )
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
@@ -69,7 +70,9 @@ def _layer():
     )
 
 
-def _backend(conv_pool, ssm_pool, prefill=LinearAttnKernelBackend.TRITON):
+def _backend(
+    conv_pool, ssm_pool, prefill=LinearAttnKernelBackend.TRITON, chunk_varlen=False
+):
     """The production backend on test pools: slot of request i is i + 1."""
     backend = GDNAttnBackend.__new__(GDNAttnBackend)
     backend.state_pool = None
@@ -94,6 +97,7 @@ def _backend(conv_pool, ssm_pool, prefill=LinearAttnKernelBackend.TRITON):
     backend.conv_states_shape = conv_pool.shape
     backend.accept_lens_pool = None
     backend.prefill_graph_metadata = None
+    backend.runs_chunk_varlen = chunk_varlen
     backend.kernel_dispatcher = GDNKernelDispatcher(
         LinearAttnKernelBackend.TRITON, prefill, LinearAttnKernelBackend.TRITON
     )
@@ -148,7 +152,9 @@ def _batch(extend_lens, prefix_lens, track=None):
 @unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
 class TestGDNPrefillGraph(CustomTestCase):
     prefill = LinearAttnKernelBackend.TRITON
+    chunk_varlen = False
     track = True
+    bucket = BUCKET
 
     def _setup(self, ssm_dtype):
         self.layer = _layer()
@@ -162,7 +168,9 @@ class TestGDNPrefillGraph(CustomTestCase):
             )
             * 0.05
         ).to(ssm_dtype)
-        self.backend = _backend(self.conv_pool, self.ssm_pool, self.prefill)
+        self.backend = _backend(
+            self.conv_pool, self.ssm_pool, self.prefill, self.chunk_varlen
+        )
         # Static inputs the captured graph reads.
         self.mixed = torch.zeros(BUCKET, DIM, device="cuda", dtype=torch.bfloat16)
         self.a = torch.zeros(BUCKET, V_HEADS, device="cuda", dtype=torch.bfloat16)
@@ -192,19 +200,20 @@ class TestGDNPrefillGraph(CustomTestCase):
 
     def _capture(self):
         meta = GDNPrefillGraphMetadata.allocate(
-            num_tokens=BUCKET,
+            num_tokens=self.bucket,
             max_seqs_cap=MAX_SEQS,
             track=self.track,
             cache_index_dtype=torch.int32,
             device=torch.device("cuda"),
         )
-        capture_batch = _batch([BUCKET], [0])
+        capture_batch = _batch([self.bucket], [0])
         self._fill(meta, capture_batch)
         snapshot = (self.conv_pool.clone(), self.ssm_pool.clone())
 
         def run():
+            n = self.bucket
             return self.backend.forward_extend(
-                self.layer, capture_batch, self.mixed, self.a, self.b
+                self.layer, capture_batch, self.mixed[:n], self.a[:n], self.b[:n]
             )
 
         stream = torch.cuda.Stream()
@@ -272,7 +281,7 @@ class TestGDNPrefillGraph(CustomTestCase):
             # Tracked lengths are >= one chunk and within the row's extend, as
             # the scheduler sets them; a chunk multiple snapshots the final state.
             ([37, 100, 5, 192], [0, 64, 130, 0], {1: 70, 3: 192}),
-            ([BUCKET], [256], {0: 300}),
+            ([self.bucket], [256], {0: 300}),
             (
                 [1, 2, 3, 5, 8, 13, 21, 34, 3, 9, 1, 30, 17, 4, 64, 20],
                 [0, 5, 0, 64, 0, 3, 0, 128, 0, 0, 7, 0, 0, 1, 0, 64],
@@ -284,6 +293,10 @@ class TestGDNPrefillGraph(CustomTestCase):
             ([120, 33] + [1] * 12, [0, 64] + list(range(100, 1300, 100)), None),
             # A tracked batch keeps its 1-token rows in the chunked rule.
             ([100, 1, 1], [0, 10, 20], {0: 64}),
+            # Small mixed steps: one short prefill row over decode rows.
+            ([16] + [1] * 15, [0] + list(range(50, 800, 50)), None),
+            ([7, 1, 1, 1], [300, 64, 65, 1000], None),
+            ([self.bucket], [0], None),
         ]
         for ssm_dtype in (torch.float32, torch.bfloat16):
             self._setup(ssm_dtype)
@@ -292,6 +305,8 @@ class TestGDNPrefillGraph(CustomTestCase):
             meta, graph, out = self._capture()
             for i, (lens, prefixes, track) in enumerate(cases):
                 if track is not None and not self.track:
+                    continue
+                if sum(lens) > self.bucket:
                     continue
                 with self.subTest(ssm_dtype=ssm_dtype, case=i):
                     self._check_replay(
@@ -324,6 +339,33 @@ class TestGDNPrefillGraphFlashInfer(TestGDNPrefillGraph):
         kernel = self.backend.kernel_dispatcher.extend_kernel
         self.assertTrue(kernel.supports_graph_extend(self.ssm_pool), str(ssm_dtype))
         return True
+
+
+class TestGDNPrefillGraphRecurrent(TestGDNPrefillGraph):
+    """A bucket small enough to run every row token by token in one kernel,
+    against the eager chunked rule: outputs agree to rounding."""
+
+    track = False
+    bucket = RECURRENT_MAX_BUCKET_TOKENS
+
+    def _rounding_only(self, *, lens, track):
+        return True
+
+    def _capture(self):
+        meta, graph, out = super()._capture()
+        self.assertTrue(meta.runs_recurrent())
+        return meta, graph, out
+
+
+@unittest.skipUnless(
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
+    "the chunked varlen kernel is SM100 only",
+)
+class TestGDNPrefillGraphChunkVarlen(TestGDNPrefillGraphRecurrent):
+    """The recurrent bucket on the chunked varlen kernel (fp32 pools; bf16 pools
+    keep the triton kernel), against the eager chunked rule."""
+
+    chunk_varlen = True
 
 
 if __name__ == "__main__":

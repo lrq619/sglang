@@ -1165,6 +1165,305 @@ def fused_recurrent_gated_delta_rule_update_fwd(
     return o
 
 
+@triton.jit
+def fused_recurrent_gated_delta_rule_tail_fwd_kernel(
+    q,
+    k,
+    v,
+    g,
+    beta,
+    o,
+    h0_source,
+    h0_indices,
+    stride_h0_source,
+    cu_seqlens,
+    scale,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    max_rows,
+    NUM_GROUPS: tl.constexpr,
+    IS_BETA_HEADWISE: tl.constexpr,
+    USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+):
+    i_v, i_ghv = tl.program_id(0), tl.program_id(1)
+    i_grp, i_hv = i_ghv // HV, i_ghv % HV
+    i_h = i_hv // (HV // H)
+    first = tl.load(cu_seqlens).to(tl.int64)
+    num_rows = tl.load(cu_seqlens + max_rows).to(tl.int64) - first
+
+    o_k = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_k = o_k < K
+    mask_v = o_v < V
+    mask_h = mask_v[:, None] & mask_k[None, :]
+    p_h_head = i_hv * K * V + o_v[:, None] * K + o_k[None, :]
+
+    for r in range(i_grp, num_rows, NUM_GROUPS):
+        t = first + r
+        idx = tl.load(h0_indices + r).to(tl.int64)
+        b_h = tl.zeros([BV, BK], dtype=tl.float32)
+        if idx >= 0:
+            b_h += tl.load(
+                h0_source + idx * stride_h0_source + p_h_head, mask=mask_h, other=0
+            ).to(tl.float32)
+        b_q = tl.load(q + (t * H + i_h) * K + o_k, mask=mask_k, other=0).to(tl.float32)
+        b_k = tl.load(k + (t * H + i_h) * K + o_k, mask=mask_k, other=0).to(tl.float32)
+        b_v = tl.load(v + (t * HV + i_hv) * V + o_v, mask=mask_v, other=0).to(
+            tl.float32
+        )
+        b_g = tl.load(g + t * HV + i_hv).to(tl.float32)
+        if USE_QK_L2NORM_IN_KERNEL:
+            b_q = b_q / (tl.sqrt(tl.sum(b_q * b_q) + 1e-6))
+            b_k = b_k / (tl.sqrt(tl.sum(b_k * b_k) + 1e-6))
+        b_q = b_q * scale
+        b_h *= exp(b_g)
+        b_v -= tl.sum(b_h * b_k[None, :], 1)
+        if IS_BETA_HEADWISE:
+            b_beta = tl.load(
+                beta + (t * HV + i_hv) * V + o_v, mask=mask_v, other=0
+            ).to(tl.float32)
+        else:
+            b_beta = tl.load(beta + t * HV + i_hv).to(tl.float32)
+        b_v *= b_beta
+        b_h += b_v[:, None] * b_k[None, :]
+        b_o = tl.sum(b_h * b_q[None, :], 1)
+        p_o = o + (t * HV + i_hv) * V + o_v
+        tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
+        if idx >= 0:
+            p_h0 = h0_source + idx * stride_h0_source + p_h_head
+            tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
+
+
+# Measured on B300 (HV=48, V=128, 128 padded rows): 8 groups run a 1-row tail in
+# 5.4 us and a 64-row tail in 74 us, against 53 / 98 us for a per-row grid.
+TAIL_FWD_NUM_GROUPS = 8
+
+
+def fused_recurrent_gated_delta_rule_tail_fwd(
+    *,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    scale: float,
+    state_pool: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    output: torch.Tensor,
+    use_qk_l2norm_in_kernel: bool = False,
+    num_groups: int = TAIL_FWD_NUM_GROUPS,
+) -> None:
+    """Single-step recurrent update of a run of 1-token rows, for CUDA graphs.
+
+    ``cu_seqlens`` [max_rows + 1] lists 1-token rows from ``cu_seqlens[0]`` and
+    repeats its last value past them; row r is token ``cu_seqlens[0] + r`` with
+    state slot ``state_indices[r]`` (negative skips the state). The grid depends
+    on the head count only, so padded rows cost no programs. ``output`` (shaped
+    like ``v``) receives the rows; other rows keep their contents.
+    """
+    _, _, H, K = k.shape
+    HV, V = v.shape[2], v.shape[3]
+    assert output.shape == v.shape and output.is_contiguous()
+    BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 8)
+    assert BK == K
+    max_rows = cu_seqlens.shape[0] - 1
+    num_groups = max(1, min(num_groups, max_rows))
+    grid = (triton.cdiv(V, BV), num_groups * HV)
+    fused_recurrent_gated_delta_rule_tail_fwd_kernel[grid](
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        o=output,
+        h0_source=state_pool,
+        h0_indices=state_indices,
+        stride_h0_source=state_pool.stride(0),
+        cu_seqlens=cu_seqlens,
+        scale=scale,
+        H=H,
+        HV=HV,
+        K=K,
+        V=V,
+        BK=BK,
+        BV=BV,
+        max_rows=max_rows,
+        NUM_GROUPS=num_groups,
+        IS_BETA_HEADWISE=beta.ndim == v.ndim,
+        USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        num_warps=1,
+        num_stages=3,
+    )
+
+
+@triton.jit
+def fused_recurrent_gated_delta_rule_packed_varlen_kernel(
+    mixed_qkv,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    o,
+    h0_source,
+    h0_indices,
+    cu_seqlens,
+    num_seqs,
+    scale,
+    num_tokens,
+    stride_mixed_qkv_tok,
+    stride_a_tok,
+    stride_b_tok,
+    stride_h0_source,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    NUM_GROUPS: tl.constexpr,
+    SOFTPLUS_THRESHOLD: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+):
+    i_v, i_ghv = tl.program_id(0), tl.program_id(1)
+    i_grp, i_hv = i_ghv // HV, i_ghv % HV
+    i_h = i_hv // (HV // H)
+
+    o_k = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_k = o_k < K
+    mask_v = o_v < V
+    mask_h = mask_v[:, None] & mask_k[None, :]
+    p_h_head = i_hv * K * V + o_v[:, None] * K + o_k[None, :]
+    q_off = i_h * K + o_k
+    k_off = H * K + i_h * K + o_k
+    v_off = 2 * H * K + i_hv * V + o_v
+
+    A_log_val = tl.load(A_log + i_hv).to(tl.float32)
+    neg_A = -tl.exp(A_log_val)
+    dt_bias_val = tl.load(dt_bias + i_hv).to(tl.float32)
+
+    n = tl.load(num_seqs)
+    for r in range(i_grp, n, NUM_GROUPS):
+        bos = tl.load(cu_seqlens + r).to(tl.int64)
+        eos = tl.load(cu_seqlens + r + 1).to(tl.int64)
+        idx = tl.load(h0_indices + r).to(tl.int64)
+        b_h = tl.zeros([BV, BK], dtype=tl.float32)
+        if idx >= 0:
+            b_h += tl.load(
+                h0_source + idx * stride_h0_source + p_h_head, mask=mask_h, other=0
+            ).to(tl.float32)
+        for t in tl.range(bos, eos, num_stages=NUM_STAGES):
+            p_mixed = mixed_qkv + t * stride_mixed_qkv_tok
+            b_q = tl.load(p_mixed + q_off, mask=mask_k, other=0).to(tl.float32)
+            b_k = tl.load(p_mixed + k_off, mask=mask_k, other=0).to(tl.float32)
+            b_v = tl.load(p_mixed + v_off, mask=mask_v, other=0).to(tl.float32)
+            a_val = tl.load(a + t * stride_a_tok + i_hv).to(tl.float32)
+            b_val = tl.load(b + t * stride_b_tok + i_hv).to(tl.float32)
+            b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6) * scale
+            b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
+            x = a_val + dt_bias_val
+            softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
+            beta_val = tl.sigmoid(b_val).to(b.dtype.element_ty).to(tl.float32)
+            b_h *= exp(neg_A * softplus_x)
+            b_v -= tl.sum(b_h * b_k[None, :], 1)
+            b_v *= beta_val
+            b_h += b_v[:, None] * b_k[None, :]
+            b_o = tl.sum(b_h * b_q[None, :], 1)
+            p_o = o + (t * HV + i_hv) * V + o_v
+            tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
+        if idx >= 0:
+            p_h0 = h0_source + idx * stride_h0_source + p_h_head
+            tl.store(p_h0, b_h.to(p_h0.dtype.element_ty), mask=mask_h)
+
+    # Tokens past every sequence (the bucket's padding) come out zero.
+    end = tl.load(cu_seqlens + n).to(tl.int64)
+    zero = tl.zeros([BV], dtype=tl.float32).to(o.dtype.element_ty)
+    for t in range(end + i_grp, num_tokens, NUM_GROUPS):
+        tl.store(o + (t * HV + i_hv) * V + o_v, zero, mask=mask_v)
+
+
+# Arbitrary starting point; tuned in the bench below.
+PACKED_VARLEN_NUM_GROUPS = 8
+
+
+def fused_recurrent_gated_delta_rule_packed_varlen(
+    *,
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    scale: float,
+    state_pool: torch.Tensor,
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    num_seqs: torch.Tensor,
+    num_v_heads: int,
+    head_v_dim: int,
+    output: Optional[torch.Tensor] = None,
+    num_groups: int = PACKED_VARLEN_NUM_GROUPS,
+    num_stages: int = 3,
+) -> torch.Tensor:
+    """Token-by-token gated delta rule over varlen sequences, for CUDA graphs.
+
+    ``mixed_qkv`` [T, (2 * H * K) + HV * V] is the post-conv packed q|k|v and
+    ``a``/``b`` [T, HV] the raw gate inputs, as in packed decode: l2norm, the
+    gates and the state update all run here. Sequence r spans
+    ``cu_seqlens[r]:cu_seqlens[r + 1]`` for r < ``num_seqs[0]`` and updates
+    pool slot ``state_indices[r]`` in place (negative: zero state, no write).
+    The grid depends on the head count only. Returns [1, T, HV, V], zero on the
+    tokens past the last sequence; written into ``output`` when given.
+    """
+    T, qkv_dim = mixed_qkv.shape
+    HV, V = num_v_heads, head_v_dim
+    K = state_pool.shape[-1]
+    H = (qkv_dim - HV * V) // (2 * K)
+    assert mixed_qkv.stride(-1) == 1 and a.stride(-1) == 1 and b.stride(-1) == 1
+    assert state_pool.stride(-1) == 1 and tuple(state_pool.shape[-3:]) == (HV, V, K)
+    BK, BV = triton.next_power_of_2(K), min(triton.next_power_of_2(V), 8)
+    assert BK == K
+    if output is None:
+        o = mixed_qkv.new_empty((1, T, HV, V))
+    else:
+        assert output.shape == (1, T, HV, V) and output.is_contiguous()
+        o = output
+    grid = (triton.cdiv(V, BV), num_groups * HV)
+    fused_recurrent_gated_delta_rule_packed_varlen_kernel[grid](
+        mixed_qkv=mixed_qkv,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        o=o,
+        h0_source=state_pool,
+        h0_indices=state_indices,
+        cu_seqlens=cu_seqlens,
+        num_seqs=num_seqs,
+        scale=scale,
+        num_tokens=T,
+        stride_mixed_qkv_tok=mixed_qkv.stride(0),
+        stride_a_tok=a.stride(0),
+        stride_b_tok=b.stride(0),
+        stride_h0_source=state_pool.stride(0),
+        H=H,
+        HV=HV,
+        K=K,
+        V=V,
+        BK=BK,
+        BV=BV,
+        NUM_GROUPS=num_groups,
+        SOFTPLUS_THRESHOLD=20.0,
+        NUM_STAGES=num_stages,
+        num_warps=1,
+    )
+    return o
+
+
 class FusedRecurrentUpdateFunction(torch.autograd.Function):
     @staticmethod
     @input_guard

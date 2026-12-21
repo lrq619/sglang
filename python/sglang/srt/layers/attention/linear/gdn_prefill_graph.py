@@ -48,6 +48,12 @@ from sglang.srt.layers.attention.linear.kda_prefill_graph import KDAPrefillTrack
 # Delta-rule chunk size of chunk_gated_delta_rule (fla/chunk.py).
 GDN_CHUNK_SIZE = 64
 
+# Buckets up to this many tokens run every row token by token in one fused
+# kernel (no row is longer than its bucket); larger buckets take the chunked
+# rule. Measured on B300: the Triton token loop beats the chunked chain up to
+# about 20 prefill tokens per row.
+RECURRENT_MAX_BUCKET_TOKENS = 32
+
 
 def chunk_o_block_size(num_tokens: int) -> int:
     """chunk_fwd_o's chunk size for a varlen batch of ``num_tokens`` rows."""
@@ -85,6 +91,7 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
     track_h_row: torch.Tensor  # [max_seqs] row of the per-chunk states h
     track_conv_start: torch.Tensor  # [max_seqs]
     num_logical_tokens: torch.Tensor  # [1]
+    num_seqs: torch.Tensor  # [1]
     # The chunked delta rule's view: trailing 1-token rows are zero length.
     rule_cu_seqlens: torch.Tensor  # [max_seqs + 1]
     rule_chunk_indices: torch.Tensor  # [max_chunks, 2]
@@ -123,6 +130,7 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             max_seqs,  # track_h_row
             max_seqs,  # track_conv_start
             1,  # num_logical_tokens
+            1,  # num_seqs
             max_seqs + 1,  # rule_cu_seqlens
             2 * max_chunks,  # rule_chunk_indices
             max_seqs + 1,  # rule_chunk_offsets
@@ -146,11 +154,12 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             track_h_row=views[5],
             track_conv_start=views[6],
             num_logical_tokens=views[7],
-            rule_cu_seqlens=views[8],
-            rule_chunk_indices=views[9].view(max_chunks, 2),
-            rule_chunk_offsets=views[10],
-            tail_cu_seqlens=views[11],
-            tail_token_mask=views[12],
+            num_seqs=views[8],
+            rule_cu_seqlens=views[9],
+            rule_chunk_indices=views[10].view(max_chunks, 2),
+            rule_chunk_offsets=views[11],
+            tail_cu_seqlens=views[12],
+            tail_token_mask=views[13],
             host=np.zeros(sum(sizes), dtype=np.int32),
             cache_indices=torch.full(
                 (max_seqs,), PAD_SLOT_ID, dtype=cache_index_dtype, device=device
@@ -164,6 +173,11 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
                 (max_seqs,), PAD_SLOT_ID, dtype=cache_index_dtype, device=device
             ),
         )
+
+    def runs_recurrent(self) -> bool:
+        """Whether this bucket runs all rows token by token: the prefix-cache
+        track plan needs the chunked rule's per-chunk states."""
+        return not self.track and self.num_tokens <= RECURRENT_MAX_BUCKET_TOKENS
 
     def can_fit(self, extend_seq_lens: list[int]) -> bool:
         return (
@@ -259,6 +273,7 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
         o = self._write(o=o, values=track_h_row)
         o = self._write(o=o, values=track_conv_start)
         o = self._write(o=o, values=np.array([total]))
+        o = self._write(o=o, values=np.array([bs]))
 
         rule_lens = lens.copy()
         rule_lens[bs - num_tail :] = 0

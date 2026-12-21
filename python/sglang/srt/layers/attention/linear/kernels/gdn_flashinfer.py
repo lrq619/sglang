@@ -707,7 +707,7 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
         place. Every launch shape depends on the bucket only; rows in no
         sequence come out zero."""
         from sglang.kernels.ops.attention.fla.fused_recurrent import (
-            fused_recurrent_gated_delta_rule_update_fwd,
+            fused_recurrent_gated_delta_rule_tail_fwd,
         )
         from sglang.kernels.ops.attention.fla.l2norm import (
             gdn_prefill_qkv_prepare_fwd,
@@ -735,15 +735,15 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             output_state_indices=head_slots,
             state_checkpoints=None,
         )
-        fused_recurrent_gated_delta_rule_update_fwd(
+        fused_recurrent_gated_delta_rule_tail_fwd(
             q=q_fi[None],
             k=k_fi[None],
             v=v_fi[None],
             g=g_log[None],
             beta=beta_fi[None],
             scale=q_fi.shape[-1] ** -0.5,
-            initial_state_source=ssm_states,
-            initial_state_indices=tail_slots,
+            state_pool=ssm_states,
+            state_indices=tail_slots,
             cu_seqlens=tail_cu_seqlens,
             output=output[None],
         )
