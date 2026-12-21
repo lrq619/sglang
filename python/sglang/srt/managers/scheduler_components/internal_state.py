@@ -191,6 +191,9 @@ class SchedulerInternalStateController:
             "chunked_prefill_size": _UpdateHandler(
                 self._validate_chunked_prefill_size, self._apply_chunked_prefill_size
             ),
+            "mixed_prefill_tokens": _UpdateHandler(
+                self._validate_mixed_prefill_tokens, self._apply_mixed_prefill_tokens
+            ),
         }
 
     def _validate_pp_micro_batch_size(self, key: str, value: Any) -> None:
@@ -252,6 +255,20 @@ class SchedulerInternalStateController:
         # init, and the startup value stays the upper bound for later updates.
         self.scheduler.chunked_prefill_size = value
         logger.info(f"chunked_prefill_size set to {value} at runtime")
+
+    def _validate_mixed_prefill_tokens(self, key: str, value: Any) -> None:
+        if not self.scheduler.is_mixed_chunk:
+            raise UpdateRejected(
+                f"{key} requires chunked prefill with --enable-mixed-chunk."
+            )
+        if isinstance(value, bool) or not isinstance(value, int):
+            raise UpdateRejected(f"{key} must be an integer, got {value!r}.")
+
+    def _apply_mixed_prefill_tokens(self, key: str, value: Any) -> None:
+        # A scheduler command, not a server arg; a value of at least
+        # chunked_prefill_size gives the default budget back.
+        self.scheduler.mixed_prefill_tokens = value
+        logger.info(f"mixed_prefill_tokens set to {value} at runtime")
 
     def _validate_dspark_clear_records(self, key: str, value: Any) -> None:
         self._require_dspark_worker(key, "clear_info_records")

@@ -301,6 +301,9 @@ from sglang.srt.managers.scheduler_components.metrics_reporter import (
     PrefillStats,
     SchedulerMetricsReporter,
 )
+from sglang.srt.managers.scheduler_components.mixed_prefill_budget import (
+    resolve_mixed_prefill_budget,
+)
 from sglang.srt.managers.scheduler_components.new_token_ratio_tracker import (
     NewTokenRatioTracker,
 )
@@ -1660,6 +1663,9 @@ class Scheduler(
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
+        # Runtime override of the mixed step's prefill tokens (set_internal_state);
+        # see resolve_mixed_prefill_budget.
+        self.mixed_prefill_tokens: Optional[int] = None
 
     def maybe_init_dynamic_chunk_sizer(self) -> None:
         """Profile a PP prefill latency model that sizes chunks per stage."""
@@ -4676,6 +4682,12 @@ class Scheduler(
             dynamic_size = self.dynamic_chunk_sizer.predict(history_len)
             if dynamic_size is not None:
                 chunked_prefill_size = dynamic_size
+        mixed_budget = resolve_mixed_prefill_budget(
+            is_mixed_chunk=self.is_mixed_chunk,
+            chunked_prefill_size=chunked_prefill_size,
+            running_bs=running_bs,
+            mixed_prefill_tokens=self.mixed_prefill_tokens,
+        )
 
         # Prefill policy
         # Get BLOCK_M from the backend for tile-budget admission logic
@@ -4692,8 +4704,8 @@ class Scheduler(
             running_batch,
             self.new_token_ratio_tracker.current,
             self.max_prefill_tokens,
-            chunked_prefill_size,
-            running_bs if self.is_mixed_chunk else 0,
+            mixed_budget.chunked_prefill_size,
+            mixed_budget.mixed_decode_tokens,
             self.priority_scheduling_preemption_threshold,
             max_prefill_bs=int(self.max_prefill_bs),
             max_running_requests=self.max_running_requests,
@@ -4933,7 +4945,7 @@ class Scheduler(
 
         # Mixed-style chunked prefill
         if (
-            self.is_mixed_chunk
+            mixed_budget.mixes
             and not running_batch.is_empty()
             and not (new_batch.return_logprob or running_batch.return_logprob)
             # mix_with_running cats input_ids but not input_embeds — shapes would mismatch
