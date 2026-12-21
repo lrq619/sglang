@@ -26,6 +26,9 @@ from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
     RECURRENT_MAX_BUCKET_TOKENS,
     GDNPrefillGraphMetadata,
 )
+from sglang.srt.layers.attention.linear.kernels.gdn_flashinfer import (
+    FlashInferGDNKernel,
+)
 from sglang.srt.layers.attention.linear.utils import LinearAttnKernelBackend
 from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
 from sglang.srt.mem_cache.kv.decl import STATE_PART
@@ -101,6 +104,12 @@ def _backend(
     backend.kernel_dispatcher = GDNKernelDispatcher(
         LinearAttnKernelBackend.TRITON, prefill, LinearAttnKernelBackend.TRITON
     )
+    extend_kernel = backend.kernel_dispatcher.extend_kernel
+    backend.prefill_graph_max_head_seqs = (
+        extend_kernel.graph_max_head_seqs
+        if isinstance(extend_kernel, FlashInferGDNKernel)
+        else None
+    )
     return backend
 
 
@@ -155,6 +164,7 @@ class TestGDNPrefillGraph(CustomTestCase):
     chunk_varlen = False
     track = True
     bucket = BUCKET
+    max_seqs = MAX_SEQS
 
     def _setup(self, ssm_dtype):
         self.layer = _layer()
@@ -201,10 +211,11 @@ class TestGDNPrefillGraph(CustomTestCase):
     def _capture(self):
         meta = GDNPrefillGraphMetadata.allocate(
             num_tokens=self.bucket,
-            max_seqs_cap=MAX_SEQS,
+            max_seqs_cap=self.max_seqs,
             track=self.track,
             cache_index_dtype=torch.int32,
             device=torch.device("cuda"),
+            max_head_seqs_cap=self.backend.prefill_graph_max_head_seqs,
         )
         capture_batch = _batch([self.bucket], [0])
         self._fill(meta, capture_batch)
@@ -297,6 +308,8 @@ class TestGDNPrefillGraph(CustomTestCase):
             ([16] + [1] * 15, [0] + list(range(50, 800, 50)), None),
             ([7, 1, 1, 1], [300, 64, 65, 1000], None),
             ([self.bucket], [0], None),
+            # More decode rows than head-sequence slots.
+            ([100] + [1] * 25, [0] + list(range(10, 1260, 50)), None),
         ]
         for ssm_dtype in (torch.float32, torch.bfloat16):
             self._setup(ssm_dtype)
@@ -306,7 +319,7 @@ class TestGDNPrefillGraph(CustomTestCase):
             for i, (lens, prefixes, track) in enumerate(cases):
                 if track is not None and not self.track:
                     continue
-                if sum(lens) > self.bucket:
+                if not meta.can_fit(lens):
                     continue
                 with self.subTest(ssm_dtype=ssm_dtype, case=i):
                     self._check_replay(
@@ -341,6 +354,21 @@ class TestGDNPrefillGraphTableAlignment(CustomTestCase):
                         self.assertEqual(table.data_ptr() % 16, 0)
 
 
+class TestGDNPrefillGraphHeadSeqCap(CustomTestCase):
+    """Only chunked-rule sequences count against the head-sequence cap: a mixed
+    step's trailing decode rows run the recurrent tail and must not force the
+    whole step out of the graph."""
+
+    def test_decode_rows_do_not_count(self):
+        backend = GDNAttnBackend.__new__(GDNAttnBackend)
+        backend.prefill_graph_max_head_seqs = 4
+        self.assertTrue(backend.prefill_graph_fits([100] + [1] * 60))
+        self.assertTrue(backend.prefill_graph_fits([9, 1, 30, 5] + [1] * 60))
+        self.assertFalse(backend.prefill_graph_fits([9, 1, 30, 5, 2] + [1] * 3))
+        backend.prefill_graph_max_head_seqs = None
+        self.assertTrue(backend.prefill_graph_fits([2] * 200))
+
+
 @unittest.skipUnless(
     torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (9, 10),
     "the FlashInfer graph extend is SM90/SM100 only",
@@ -352,6 +380,8 @@ class TestGDNPrefillGraphFlashInfer(TestGDNPrefillGraph):
 
     prefill = LinearAttnKernelBackend.FLASHINFER
     track = False
+    # Above the SM90 head-sequence cap, so replays run on its leading views.
+    max_seqs = 32
 
     def _rounding_only(self, *, lens, track):
         return True

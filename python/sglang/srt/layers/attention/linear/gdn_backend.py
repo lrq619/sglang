@@ -28,6 +28,7 @@ from sglang.srt.layers.attention.hybrid_linear_attn_backend import MambaAttnBack
 from sglang.srt.layers.attention.linear.gdn_prefill_graph import (
     GDNPrefillGraphMetadata,
     buckets_keep_chunk_o_block_size,
+    num_rule_seqs,
 )
 from sglang.srt.layers.attention.linear.kda_prefill_graph import (
     KDAPrefillTrackRows,
@@ -605,6 +606,12 @@ class GDNAttnBackend(MambaAttnBackendBase):
         self.prefill_graph_max_seqs = min(
             self.req_to_token_pool.size, envs.SGLANG_GDN_PREFILL_GRAPH_MAX_SEQS.get()
         )
+        extend_kernel = self.kernel_dispatcher.extend_kernel
+        self.prefill_graph_max_head_seqs = (
+            extend_kernel.graph_max_head_seqs
+            if isinstance(extend_kernel, FlashInferGDNKernel)
+            else None
+        )
 
     def supports_prefill_graph_extend(self) -> bool:
         # Read here, not in __init__: the support check reads model_config.
@@ -657,6 +664,15 @@ class GDNAttnBackend(MambaAttnBackendBase):
     def prefill_graph_extend_active(self) -> bool:
         return self.prefill_graph_metadata is not None
 
+    def prefill_graph_fits(self, extend_seq_lens: list[int]) -> bool:
+        # Only the FlashInfer graph extend caps head sequences, and it never runs
+        # the track plan (see _prefill_graph_extend_supported).
+        return (
+            self.prefill_graph_max_head_seqs is None
+            or num_rule_seqs(extend_seq_lens, track=False)
+            <= self.prefill_graph_max_head_seqs
+        )
+
     def init_prefill_graph_metadata(
         self, forward_batch: ForwardBatch
     ) -> GDNPrefillGraphMetadata:
@@ -664,6 +680,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         meta = GDNPrefillGraphMetadata.allocate(
             num_tokens=forward_batch.positions.shape[0],
             max_seqs_cap=self.prefill_graph_max_seqs,
+            max_head_seqs_cap=self.prefill_graph_max_head_seqs,
             # Any replay of this bucket may carry prefix-cache snapshots (the
             # extra buffer is only on with the radix cache).
             track=get_exec().mamba.enable_mamba_extra_buffer,
@@ -1297,8 +1314,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 g=g,
                 beta=beta,
                 ssm_states=ssm_states,
-                head_cu_seqlens=meta.rule_cu_seqlens,
-                head_slots=meta.rule_cache_indices,
+                head_cu_seqlens=meta.head_cu_seqlens,
+                head_slots=meta.head_cache_indices,
                 tail_cu_seqlens=meta.tail_cu_seqlens,
                 tail_slots=meta.tail_slots,
             )

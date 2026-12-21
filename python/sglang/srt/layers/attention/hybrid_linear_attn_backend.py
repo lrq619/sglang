@@ -53,6 +53,7 @@ from sglang.srt.utils import is_pin_memory_available
 
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.graph_variants import AttentionGraphVariants
+    from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.layers.attention.verify_mask import VerifyMask
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
 
@@ -158,6 +159,11 @@ class MambaAttnBackendBase(AttentionBackend):
     def prefill_graph_extend_active(self) -> bool:
         """Whether the extend being captured or replayed runs on those tables."""
         return False
+
+    def prefill_graph_fits(self, extend_seq_lens: list[int]) -> bool:
+        """Whether those tables hold a batch of these extend lengths, beyond the
+        request bound the runner checks on prefill_cuda_graph_max_batch_size."""
+        return True
 
     def init_prefill_graph_metadata(self, forward_batch: ForwardBatch):
         raise NotImplementedError()
@@ -1306,6 +1312,22 @@ class HybridLinearAttnBackend(AttentionBackend):
                 "Breakable prefill CUDA graphs capture the %s extend.",
                 type(linear_attn_backend).__name__,
             )
+
+    def can_run_prefill_cuda_graph(self, forward_batch: ForwardBatch) -> bool:
+        extend_seq_lens = forward_batch.extend_seq_lens_cpu
+        return (
+            not self.use_captured_forward_metadata_for_breakable_cuda_graph
+            or extend_seq_lens is None
+            or self.linear_attn_backend.prefill_graph_fits(extend_seq_lens)
+        )
+
+    def vote_prefill_cuda_graph(self, batch: ScheduleBatch) -> bool:
+        """can_run_prefill_cuda_graph judged from the schedule batch, for the DP
+        prefill-graph vote: no rank replays while another runs eagerly."""
+        return (
+            not self.use_captured_forward_metadata_for_breakable_cuda_graph
+            or self.linear_attn_backend.prefill_graph_fits(batch.extend_lens)
+        )
 
     @property
     def data_type(self):

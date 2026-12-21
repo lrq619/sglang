@@ -227,6 +227,11 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
 
         sm_major = torch.cuda.get_device_capability()[0]
         self.use_state_pool = sm_major >= 10
+        # The SM90 prefill launches one CTA per (sequence slot, head), so a
+        # captured bucket's empty slots cost launch time (about 40 us per layer
+        # at 128 slots on H200); 8 and 16 slots measured the same. SM100 runs a
+        # persistent kernel whose grid does not grow with the slots.
+        self.graph_max_head_seqs: Optional[int] = 16 if sm_major == 9 else None
         # The SM120 chunked-prefill kernel only accepts float32 initial
         # states; SM100 accepts the state-pool dtype directly.
         self._prefill_needs_fp32_state = sm_major >= 12
