@@ -596,7 +596,8 @@ class GDNAttnBackend(MambaAttnBackendBase):
             )
         )
         self._use_strided_target_verify_qkv = False
-        # The chunked varlen kernel uses sm_100 mma and is tuned on B300 only.
+        # Tuned on B300 only. It also runs correctly on SM90 (sm_80 mma.sync), but
+        # on H200 it loses to the triton token loop from 8 decode rows up.
         self.runs_chunk_varlen = (
             is_cuda() and torch.cuda.get_device_capability()[0] == 10
         )

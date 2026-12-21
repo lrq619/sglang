@@ -122,7 +122,7 @@ async def run_shape(args, B, L, fpm, rng, out_dir):
     # Mixed chunking decodes the early streams on every prefill step of the
     # later ones, so those steps come out of the same token budget.
     n_fill_steps = -(-B * L // (args.chunk - B))
-    max_new = n_fill_steps + args.baseline_steps + n_probe_steps + 200
+    max_new = n_fill_steps + args.baseline_steps + n_probe_steps + args.extra_steps
     os.makedirs(out_dir, exist_ok=True)
     fpm.drain()
 
@@ -205,6 +205,9 @@ async def main():
     ap.add_argument("--gap", type=int, default=6, help="decode steps between probes")
     ap.add_argument("--baseline-steps", type=int, default=60)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument(
+        "--extra-steps", type=int, default=200, help="decode budget past the estimate"
+    )
     args = ap.parse_args()
     args.probe_lens = [int(x) for x in args.probe_lens.split(",")]
     endpoint = open(f"{args.run_dir}/servers/fpm_endpoint.txt").read().strip() + ".0"

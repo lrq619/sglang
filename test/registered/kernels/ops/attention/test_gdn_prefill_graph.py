@@ -320,9 +320,30 @@ class TestGDNPrefillGraph(CustomTestCase):
                     )
 
 
+@unittest.skipUnless(torch.cuda.is_available(), "needs a GPU")
+class TestGDNPrefillGraphTableAlignment(CustomTestCase):
+    """An odd sequence cap (a req pool of odd size) once left rule_cu_seqlens
+    4-byte aligned, which the SM90 FlashInfer prefill rejects (8-byte cu_seqlens)."""
+
+    def test_every_table_is_16_byte_aligned(self):
+        for num_tokens, max_seqs_cap in [(5, 128), (37, 17), (512, 81), (2048, 127)]:
+            meta = GDNPrefillGraphMetadata.allocate(
+                num_tokens=num_tokens,
+                max_seqs_cap=max_seqs_cap,
+                track=False,
+                cache_index_dtype=torch.int32,
+                device=torch.device("cuda"),
+            )
+            for name in meta.__struct_fields__:
+                table = getattr(meta, name)
+                if isinstance(table, torch.Tensor) and table.dtype == torch.int32:
+                    with self.subTest(num_tokens=num_tokens, table=name):
+                        self.assertEqual(table.data_ptr() % 16, 0)
+
+
 @unittest.skipUnless(
-    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10,
-    "the FlashInfer graph extend is SM100 only",
+    torch.cuda.is_available() and torch.cuda.get_device_capability()[0] in (9, 10),
+    "the FlashInfer graph extend is SM90/SM100 only",
 )
 class TestGDNPrefillGraphFlashInfer(TestGDNPrefillGraph):
     """The FlashInfer head kernel in the captured bucket against eager FlashInfer.
@@ -337,8 +358,12 @@ class TestGDNPrefillGraphFlashInfer(TestGDNPrefillGraph):
 
     def _supported(self, ssm_dtype):
         kernel = self.backend.kernel_dispatcher.extend_kernel
-        self.assertTrue(kernel.supports_graph_extend(self.ssm_pool), str(ssm_dtype))
-        return True
+        # SM90 reads only fp32 pools in place; a bf16 pool keeps the eager break.
+        expected = ssm_dtype == torch.float32 or torch.cuda.get_device_capability()[0] == 10
+        self.assertEqual(
+            kernel.supports_graph_extend(self.ssm_pool), expected, str(ssm_dtype)
+        )
+        return expected
 
 
 class TestGDNPrefillGraphRecurrent(TestGDNPrefillGraph):

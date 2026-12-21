@@ -54,6 +54,9 @@ GDN_CHUNK_SIZE = 64
 # about 20 prefill tokens per row.
 RECURRENT_MAX_BUCKET_TOKENS = 32
 
+# Every table in ``packed`` starts on a 16-byte boundary.
+_TABLE_ALIGN_INTS = 4
+
 
 def chunk_o_block_size(num_tokens: int) -> int:
     """chunk_fwd_o's chunk size for a varlen batch of ``num_tokens`` rows."""
@@ -137,8 +140,11 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             max_seqs + 1,  # tail_cu_seqlens
             num_tokens,  # tail_token_mask
         ]
-        packed = torch.zeros(sum(sizes), dtype=torch.int32, device=device)
-        views = torch.split(packed, sizes)
+        padded = [_table_stride(n) for n in sizes]
+        packed = torch.zeros(sum(padded), dtype=torch.int32, device=device)
+        views = [
+            view[:n] for view, n in zip(torch.split(packed, padded), sizes, strict=True)
+        ]
         return cls(
             num_tokens=num_tokens,
             max_seqs=max_seqs,
@@ -160,7 +166,7 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             rule_chunk_offsets=views[11],
             tail_cu_seqlens=views[12],
             tail_token_mask=views[13],
-            host=np.zeros(sum(sizes), dtype=np.int32),
+            host=np.zeros(sum(padded), dtype=np.int32),
             cache_indices=torch.full(
                 (max_seqs,), PAD_SLOT_ID, dtype=cache_index_dtype, device=device
             ),
@@ -309,7 +315,7 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
 
     def _write(self, *, o: int, values: np.ndarray) -> int:
         self.host[o : o + values.shape[0]] = values
-        return o + values.shape[0]
+        return o + _table_stride(values.shape[0])
 
     def _write_pairs(
         self, *, o: int, counts: np.ndarray, rows: int, pad: tuple[int, int]
@@ -323,7 +329,13 @@ class GDNPrefillGraphMetadata(msgspec.Struct, frozen=True):
             table[:n, 1] = np.arange(n) - np.repeat(np.cumsum(counts) - counts, counts)
         table[n:, 0] = pad[0]
         table[n:, 1] = pad[1]
-        return o + 2 * rows
+        return o + _table_stride(2 * rows)
+
+
+def _table_stride(num_ints: int) -> int:
+    """int32 slots a table takes in ``packed``: kernels read some tables with
+    vector loads (the SM90 FlashInfer GDN prefill assumes 8-byte cu_seqlens)."""
+    return -(-num_ints // _TABLE_ALIGN_INTS) * _TABLE_ALIGN_INTS
 
 
 def _num_single_token_tail(lens: np.ndarray) -> int:

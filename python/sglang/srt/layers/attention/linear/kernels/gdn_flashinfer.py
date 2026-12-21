@@ -680,9 +680,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
 
     def supports_graph_extend(self, ssm_states: torch.Tensor) -> bool:
         """Whether a breakable prefill graph can capture extend_graph on this pool:
-        the in-place SM100 kernel only reads device tables, never host lengths."""
+        the in-place SM90 and SM100 kernels only read device tables, never host lengths."""
         return (
-            torch.cuda.get_device_capability()[0] == 10
+            torch.cuda.get_device_capability()[0] in (9, 10)
             and self._prefill_fn is not None
             and self._extend_reads_pool_in_place(ssm_states)
         )
@@ -734,6 +734,9 @@ class FlashInferGDNKernel(LinearAttnKernelBase):
             state_indices=head_slots,
             output_state_indices=head_slots,
             state_checkpoints=None,
+            # CP routing is chosen per call on host heuristics; a captured bucket
+            # must keep the one-launch non-CP kernel.
+            use_cp=False,
         )
         fused_recurrent_gated_delta_rule_tail_fwd(
             q=q_fi[None],
