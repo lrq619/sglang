@@ -531,6 +531,14 @@ class ExecMamba(msgspec.Struct):
         "interior states beyond the cap are removed while their full KV remains. "
         "Tail, fork, and locked nodes are preserved. Must be -1 or a positive integer.",
     ] = -1
+    mamba_chunk_checkpoint_interval: A[
+        int,
+        "Minimum tokens between two radix-cache checkpoints of a request whose prompt is "
+        "prefilled in chunks (0 checkpoints after every chunk). Every checkpoint stores a full "
+        "Mamba state, also in the external cache, so small chunks fill the caches with states. "
+        "The end of the prompt and a branching point are always checkpointed. "
+        "Applies to the extra_buffer Mamba radix cache strategies.",
+    ] = 0
     enable_mamba_cache_stochastic_rounding: A[
         bool,
         "Enable stochastic rounding when writing FP16 Mamba SSM cache states. Requires --mamba-ssm-dtype float16 and CUDA. With --mamba-backend triton, requires SM100.",

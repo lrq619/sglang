@@ -12,6 +12,7 @@ from unittest import mock
 
 import torch
 
+from sglang.srt.mem_cache.common import checkpoint_kv_cache, checkpoint_prefill_chunk
 from sglang.srt.mem_cache.unified_cache.cache_action import MambaEvictExcessPathStates
 from sglang.srt.mem_cache.unified_cache.component_type import ComponentType
 from sglang.srt.mem_cache.unified_cache.components.mamba import (
@@ -26,6 +27,7 @@ from sglang.srt.server_args import ServerArgs
 from sglang.test.kits.unified_radix_cache.config import (
     CacheConfig,
 )
+from sglang.test.kits.unified_radix_cache.fixtures import build_fixture
 from sglang.test.kits.unified_radix_cache.mixins import UnifiedRadixCacheFixtures
 from sglang.test.test_utils import CustomTestCase
 
@@ -368,6 +370,55 @@ class TestMambaPathCapWriteThroughOrdering(UnifiedRadixCacheFixtures, CustomTest
         self.assertEqual(
             req_to_token_pool.mamba_allocator.available_size(), available + 1
         )
+
+
+@unittest.skipUnless(torch.cuda.is_available(), "mamba pool fixtures need CUDA")
+class TestMambaChunkCheckpointInterval(UnifiedRadixCacheFixtures, CustomTestCase):
+    """--mamba-chunk-checkpoint-interval: a skipped chunk must still reach the
+    tree with the next checkpoint, and must not cost a Mamba state."""
+
+    cfg = CacheConfig(
+        components=(ComponentType.FULL, ComponentType.MAMBA),
+        enable_mamba_extra_buffer=True,
+    )
+
+    def _state_depths(self, *, interval, branching=None):
+        """Prefill 8 tokens in chunks of 2; the depths that got a Mamba state."""
+        cache, allocator, pool = build_fixture(self.cfg)
+        req, kv_indices = self._make_inflight_req(
+            cache, allocator, pool, list(range(8)), allocated=True
+        )
+        req.mamba_branching_seqlen = branching
+        for end in (2, 4, 6, 8):
+            req.extend_end = end
+            req.kv.mamba_last_track_seqlen = end
+            req.kv.mamba_last_track_idx = end // 2 % 2
+            if end < 8:
+                checkpoint_prefill_chunk(req, cache, mamba_interval=interval)
+            else:
+                checkpoint_kv_cache(req, cache)
+            self.assertEqual(req.prefix_len, end)
+        self.assertEqual(req.kv.cache_protected_len, 8)
+        self.assertEqual(
+            cache.path_device_indices(req.last_node).tolist(), kv_indices.tolist()
+        )
+        cache.sanity_check()
+
+        depths, depth, node = [], 0, cache.root_node
+        while node.children:
+            node = next(iter(node.children.values()))
+            depth += len(node.key)
+            if node.component_data[ComponentType.MAMBA].value is not None:
+                depths.append(depth)
+        return depths
+
+    def test_states_are_at_least_an_interval_apart(self):
+        self.assertEqual(self._state_depths(interval=0), [2, 4, 6, 8])
+        self.assertEqual(self._state_depths(interval=4), [4, 8])
+        self.assertEqual(self._state_depths(interval=100), [8])
+
+    def test_branching_point_keeps_its_state(self):
+        self.assertEqual(self._state_depths(interval=100, branching=2), [2, 8])
 
 
 if __name__ == "__main__":

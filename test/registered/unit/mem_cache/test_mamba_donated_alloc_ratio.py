@@ -503,6 +503,7 @@ class TestMambaDonationCheckpointIntegration(CustomTestCase):
         scheduler = Scheduler.__new__(Scheduler)
         scheduler.disaggregation_mode = None
         scheduler.tree_cache = cache
+        scheduler.mamba_chunk_checkpoint_interval = 0
         scheduler.stash_chunked_request(req)
 
         match = cache.match_prefix(MatchPrefixParams(key=RadixKey(array("q", tokens))))

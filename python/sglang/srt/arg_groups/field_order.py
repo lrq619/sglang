@@ -341,6 +341,7 @@ POSITIONAL_FIELD_ORDER = (
     "max_mamba_cache_size",
     "mamba_ssm_dtype",
     "mamba_max_states_per_path",
+    "mamba_chunk_checkpoint_interval",
     "enable_mamba_cache_stochastic_rounding",
     "mamba_cache_philox_rounds",
     "mamba_full_memory_ratio",

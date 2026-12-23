@@ -344,7 +344,10 @@ from sglang.srt.managers.utils import (
 )
 from sglang.srt.mem_cache import kv_cache_builder
 from sglang.srt.mem_cache.allocator.page_interleave import page_interleave_shard_size
-from sglang.srt.mem_cache.common import checkpoint_kv_cache, storage_prefetch_end
+from sglang.srt.mem_cache.common import (
+    checkpoint_prefill_chunk,
+    storage_prefetch_end,
+)
 from sglang.srt.mem_cache.events import KvEventLoraNames
 from sglang.srt.mem_cache.kv.alloc.forward_steps import (
     ForwardLaunch,
@@ -1657,6 +1660,11 @@ class Scheduler(
             self.chunked_prefill_size = None
         self.chunked_reqs = IndexedReqList(ListKind.CHUNKED, abort=self._abort_chunked)
         self._pending_chunked_abort_req = None
+        self.mamba_chunk_checkpoint_interval = (
+            get_exec().mamba.mamba_chunk_checkpoint_interval
+            if get_exec().mamba.enable_mamba_extra_buffer
+            else 0
+        )
         self.is_mixed_chunk = (
             self.chunked_prefill_size is not None and get_schedule().enable_mixed_chunk
         )
@@ -4288,7 +4296,11 @@ class Scheduler(
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
             self.checkpoint_disagg_prefill(req)
         else:
-            checkpoint_kv_cache(req, self.tree_cache)
+            checkpoint_prefill_chunk(
+                req,
+                self.tree_cache,
+                mamba_interval=self.mamba_chunk_checkpoint_interval,
+            )
 
     def process_pending_chunked_abort(self) -> None:
         """Abort an in-flight chunked-prefill request once it is safe to do so.

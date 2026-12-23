@@ -242,6 +242,22 @@ def checkpoint_kv_cache(req: Req, tree_cache: BasePrefixCache) -> None:
     req.prefix_len = req.extend_end
 
 
+def checkpoint_prefill_chunk(
+    req: Req, tree_cache: BasePrefixCache, *, mamba_interval: int
+) -> None:
+    """Checkpoint a request between two prefill chunks, at most once per
+    ``mamba_interval`` tokens; a skipped chunk's KV stays the request's own
+    until a later checkpoint inserts it."""
+    if (
+        req.extend_end - req.kv.cache_protected_len >= mamba_interval
+        or req.mamba_branching_seqlen is not None
+        and req.kv.mamba_last_track_seqlen == req.mamba_branching_seqlen
+    ):
+        checkpoint_kv_cache(req, tree_cache)
+    else:
+        req.prefix_len = req.extend_end
+
+
 def evict_from_tree_cache(
     tree_cache: BasePrefixCache | None, num_tokens: int
 ) -> bool | None:
